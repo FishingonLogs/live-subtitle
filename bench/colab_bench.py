@@ -313,6 +313,7 @@ class Bench:
         self.rpath, self.spath = self.out / "results.json", self.out / "samples.jsonl"
         self.stages = set(a.stages)
         self.use_comet = not a.no_comet
+        self.unload = None  # LLM 翻完、評分前先卸載，避免 Ollama 與 COMET 同時佔記憶體
         self.cuda = False
         self.results: dict = {"env": {}, "asr": {}, "mt": {}, "e2e": {}}
         self.asr_out: dict[str, dict[tuple[str, str], dict]] = {}
@@ -484,10 +485,14 @@ class Bench:
     def mt_system(self, name: str, tr) -> None:
         m = {"status": "done", "speed_note": SPEED_NOTE}
         recs, secs_all, errs = [], [], 0
+        outs = []
         for d in ("zh-en", "en-zh"):
             src, tgt = d.split("-")
             srcs, refs = self.mt_refs(d)
-            hyps, secs, errors = self.translate_all(tr, [(s, src, tgt, it["id"]) for s, it in zip(srcs, self.items)])
+            outs.append((d, tgt, srcs, refs, *self.translate_all(tr, [(s, src, tgt, it["id"]) for s, it in zip(srcs, self.items)])))
+        if self.unload:
+            self.unload()
+        for d, tgt, srcs, refs, hyps, secs, errors in outs:
             res, per = score_mt(srcs, hyps, refs, tgt, self.use_comet, self.cuda)
             res["median_sec"] = med(secs)
             res["errors"] = errors
@@ -545,18 +550,21 @@ class Bench:
                 self.save()
                 continue
             log(f"[{section}] {key}")
+            release_comet()
             tr, reason = build_ollama(model)
             if tr is None:
                 log(f"  略過 {model}：{reason}")
                 self.results[section][key] = {"status": "skipped", "reason": reason}
                 self.save()
                 continue
+            self.unload = lambda m=model: stop_ollama(m)
             try:
                 fn(key, tr)
             except Exception as e:
                 log(f"  {key} 失敗：{type(e).__name__}: {e}")
                 self.results[section][key] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
             finally:
+                self.unload = None
                 del tr
                 stop_ollama(model)
                 free_memory()
@@ -566,7 +574,7 @@ class Bench:
     def e2e_system(self, key: str, tr, tier: str) -> None:
         asr = self.asr_out[tier]
         m = {"status": "done", "asr_tier": tier, "translator": tr.name, "speed_note": SPEED_NOTE}
-        recs, secs_all = [], []
+        recs, secs_all, outs = [], [], []
         for d in ("zh-en", "en-zh"):
             lang = d.split("-")[0]
             _, refs = self.mt_refs(d)
@@ -577,7 +585,10 @@ class Bench:
                 text = a.get("hyp", "")
                 sl = a.get("lang_pp") or lang
                 pairs.append((text, sl, "en" if sl == "zh" else "zh", it["id"]))
-            hyps, secs, errors = self.translate_all(tr, pairs)
+            outs.append((d, refs, true_src, pairs, *self.translate_all(tr, pairs)))
+        if self.unload:
+            self.unload()
+        for d, refs, true_src, pairs, hyps, secs, errors in outs:
             res, per = score_mt(true_src, hyps, refs, d.split("-")[1], self.use_comet, self.cuda)
             res["median_sec"] = med(secs)
             res["errors"] = errors
@@ -646,16 +657,19 @@ class Bench:
             self.results["e2e"][key] = {"status": "skipped", "reason": why}
             self.save()
             return
+        release_comet()
         tr, reason = build_ollama(model)
         if tr is None:
             self.results["e2e"][key] = {"status": "skipped", "reason": reason}
             self.save()
             return
+        self.unload = lambda: stop_ollama(model)
         try:
             self.e2e_system(key, tr, "nvidia-high")
         except Exception as e:
             self.results["e2e"][key] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
         finally:
+            self.unload = None
             del tr
             stop_ollama(model)
             free_memory()
