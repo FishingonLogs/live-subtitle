@@ -1,0 +1,4 @@
+﻿jiwer>=3.0
+sacrebleu>=2.4
+unbabel-comet>=2.2.2
+opencc-python-reimplemented>=0.1.7
