@@ -1,4 +1,19 @@
-﻿jiwer>=3.0
+# 第一輪（指標與評分）
+jiwer>=3.0
 sacrebleu>=2.4
 unbabel-comet>=2.2.2
 opencc-python-reimplemented>=0.1.7
+# 第二輪 asr2（cohere/voxtral/nemotron 皆用 transformers 原生類別；nemotron 需 >=5.13，voxtral >=5.2，cohere >=5.4）
+# 若與 unbabel-comet 的 transformers 版本限制衝突，請改在獨立的 Colab 執行階段只跑 --stages asr2
+transformers>=5.13
+accelerate
+soundfile
+librosa
+protobuf
+mistral-common[audio]
+# 第二輪 punct-xlmr（ONNX 推論與 config.yaml 解析；不使用 punctuators 套件，避免它下載未釘選 revision 的檔案）
+onnxruntime
+sentencepiece
+pyyaml
+# madlad400-3b-mt 轉 CT2 用（ct2-transformers-converter 隨 ctranslate2 安裝；轉檔需要 torch、transformers、sentencepiece）
+ctranslate2>=4.5

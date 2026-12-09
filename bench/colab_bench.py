@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """live-subtitle 準確度測試（Colab GPU 用）。資料：FLEURS test（CC-BY-4.0）的 zh/en 對齊句子。
 
-三層：asr（各等級辨識 CER/WER）、mt（純文字翻譯 BLEU/chrF/COMET）、e2e（辨識輸出再翻譯）。
-只使用 livesub.models.REGISTRY 與 Ollama 允許清單內的模型，外加評分用的 Unbabel/wmt22-comet-da。
+五段：asr（各等級辨識 CER/WER）、asr2（第二輪候選辨識模型）、punct（Breeze 輸出補標點）、
+mt（純文字翻譯 BLEU/chrF/COMET）、e2e（辨識輸出再翻譯）。
+只使用 livesub.models.REGISTRY／BENCH_CANDIDATES 與 Ollama 允許清單內的模型，外加評分用的 Unbabel/wmt22-comet-da。
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import gc
+import hashlib
 import json
 import os
 import random
@@ -27,7 +29,12 @@ import numpy as np
 
 FLEURS_REPO = "google/fleurs"
 FLEURS_LANG = {"zh": "cmn_hans_cn", "en": "en_us"}
-DEFAULT_LLMS = "gemma3:4b,gemma3:12b,llama3.1:8b,ycchen/breeze-7b-instruct-v1_0,phi4-mini"
+DEFAULT_LLMS = "gemma3:4b,gemma3:12b,translategemma:4b,gemma4:e2b,gemma4:e4b,llama3.1:8b"
+DEFAULT_ASR2 = "cohere-transcribe,voxtral-realtime,nemotron-asr-stream"
+PUNCT_LLM = "gemma3:1b"
+ASR_P90_LIMIT = 1.2
+MT_P90_LIMIT = 0.5
+VOXTRAL_MIN_GIB = 15.5
 COMET_MODEL = "Unbabel/wmt22-comet-da"
 OLLAMA_URL = "http://127.0.0.1:11434"
 SEED = 1234
@@ -36,6 +43,223 @@ SPEED_NOTE = "Colab 硬體，速度僅供參考"
 
 def log(*a):
     print(*a, flush=True)
+
+
+# ---------------------------------------------------------------- 純函式（可單元測試） ----
+
+_ZH_DIGIT = {"零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7,
+             "八": 8, "九": 9}
+_ZH_UNIT = {"十": 10, "百": 100, "千": 1000}
+_ZH_BIG = {"萬": 10 ** 4, "万": 10 ** 4, "億": 10 ** 8, "亿": 10 ** 8}
+_ZH_NUM_CHARS = "".join([*_ZH_DIGIT, *_ZH_UNIT, *_ZH_BIG])
+_ZH_RUN = re.compile(f"[{_ZH_NUM_CHARS}]+(?:[點点][{''.join(_ZH_DIGIT)}]+)?")
+_ZH_PERCENT = re.compile(f"百分之({_ZH_RUN.pattern})")
+
+
+def _cn_int(s: str) -> int:
+    if not any(c in _ZH_UNIT or c in _ZH_BIG for c in s):  # 二零二四：逐位
+        return int("".join(str(_ZH_DIGIT[c]) for c in s))
+    total = section = num = 0
+    for i, c in enumerate(s):
+        if c in _ZH_DIGIT:
+            num = _ZH_DIGIT[c]
+            if i == len(s) - 1 and i > 0 and s[i - 1] in "百千萬万億亿" and "零" not in s and "〇" not in s:
+                u = _ZH_UNIT.get(s[i - 1]) or _ZH_BIG[s[i - 1]]
+                section += num * u // 10  # 一千二、三萬五
+                num = 0
+        elif c in _ZH_UNIT:
+            section += (num or 1) * _ZH_UNIT[c]
+            num = 0
+        else:
+            total += (section + num or 1) * _ZH_BIG[c]
+            section = num = 0
+    return total + section + num
+
+
+def _cn_run(m: re.Match) -> str:
+    t = m.group(0)
+    head, _, frac = re.split(r"([點点])", t, maxsplit=1) if re.search("[點点]", t) else (t, "", "")
+    out = str(_cn_int(head)) if head else "0"
+    if frac:
+        out += "." + "".join(str(_ZH_DIGIT[c]) for c in frac)
+    return out
+
+
+def zh_numnorm(s: str) -> str:
+    """中文數字寫法轉阿拉伯數字（二十三→23、一百零五→105、三點五→3.5、百分之十→10%）。"""
+    s = _ZH_PERCENT.sub(lambda m: _ZH_RUN.sub(_cn_run, m.group(1)) + "%", s)
+    return _ZH_RUN.sub(_cn_run, s)
+
+
+_EN_UNITS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+    "seventeen eighteen nineteen".split())}
+_EN_TENS = {w: 20 + 10 * i for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split())}
+_EN_SCALES = {"thousand": 10 ** 3, "million": 10 ** 6, "billion": 10 ** 9}
+_EN_DIGITS = {w: i for w, i in _EN_UNITS.items() if i < 10}
+_EN_NUMWORDS = {*_EN_UNITS, *_EN_TENS, *_EN_SCALES, "hundred"}
+
+
+def _en_value(words: list[str]) -> list[int]:
+    """一串數字詞切成數字（twenty twenty four→[20, 24]；one hundred and five→[105]）。"""
+    nums, cur, total, last = [], 0, 0, None
+
+    def flush():
+        nonlocal cur, total, last
+        nums.append(total + cur)
+        cur = total = 0
+        last = None
+
+    for w in words:
+        if w == "and":
+            continue
+        kind = ("unit" if w in _EN_UNITS and _EN_UNITS[w] < 10 else "teen" if w in _EN_UNITS
+                else "tens" if w in _EN_TENS else "hundred" if w == "hundred" else "scale")
+        if last is not None and ((kind in ("unit", "teen") and last in ("unit", "teen", "tens-unit"))
+                                 or (kind in ("tens", "teen") and last in ("tens", "tens-unit", "unit", "teen"))):
+            if not (kind == "unit" and last == "tens"):
+                flush()
+        if kind in ("unit", "teen"):
+            cur += _EN_UNITS[w]
+            last = "tens-unit" if kind == "unit" and last == "tens" else kind
+        elif kind == "tens":
+            cur += _EN_TENS[w]
+            last = "tens"
+        elif kind == "hundred":
+            cur = (cur or 1) * 100
+            last = "hundred"
+        else:
+            total += (cur or 1) * _EN_SCALES[w]
+            cur = 0
+            last = "scale"
+    flush()
+    return nums
+
+
+def en_numnorm(text: str) -> str:
+    """英文數字詞轉數字（twenty three→23、one hundred and five→105、three point five→3.5、50 percent→50%）。"""
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    ws = [(m.group(0).lower(), m.start(), m.end()) for m in re.finditer(r"[A-Za-z]+", text)]
+    out, pos, i = [], 0, 0
+
+    def joined(a: int, b: int) -> bool:
+        return bool(re.fullmatch(r"[\s\-]+", text[ws[a][2]:ws[b][1]]))
+
+    while i < len(ws):
+        if ws[i][0] not in _EN_NUMWORDS:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(ws) and joined(j, j + 1):
+            nxt = ws[j + 1][0]
+            if nxt in _EN_NUMWORDS:
+                j += 1
+            elif nxt == "and" and j + 2 < len(ws) and ws[j][0] in ("hundred", "thousand", "million") \
+                    and ws[j + 2][0] in _EN_NUMWORDS and joined(j + 1, j + 2):
+                j += 2
+            else:
+                break
+        nums = _en_value([w for w, _, _ in ws[i:j + 1]])
+        s = "".join(map(str, nums)) if len(nums) > 1 and all(10 <= n < 100 or n == 0 for n in nums) \
+            else " ".join(map(str, nums))
+        end = ws[j][2]
+        k = j
+        if k + 2 < len(ws) and ws[k + 1][0] == "point" and joined(k, k + 1) \
+                and ws[k + 2][0] in _EN_DIGITS and joined(k + 1, k + 2):
+            digits, k = "", k + 2
+            while k < len(ws) and ws[k][0] in _EN_DIGITS and (k == j + 2 or joined(k - 1, k)):
+                digits += str(_EN_DIGITS[ws[k][0]])
+                end = ws[k][2]
+                k += 1
+            s += "." + digits
+        out.append(text[pos:ws[i][1]])
+        out.append(s)
+        pos = end
+        i = k if k > j else j + 1
+    out.append(text[pos:])
+    return re.sub(r"(\d)\s*(?:per\s?cent\b|%)", r"\1%", "".join(out), flags=re.I)
+
+
+_ZH_PUNCT_MAP = {",": "，", ";": "；", ":": "：", "?": "？", "!": "！", ".": "。", "(": "（", ")": "）"}
+
+
+def _is_cjk_char(c: str) -> bool:
+    return bool(c) and ("一" <= c <= "鿿" or "㐀" <= c <= "䶿")
+
+
+def to_fullwidth_zh_punct(text: str) -> str:
+    """與中文相鄰的半形標點換全形（小數點與英文句內標點不動），並去掉標點旁的空白。"""
+    chars = list(text)
+    for i, c in enumerate(chars):
+        if c not in _ZH_PUNCT_MAP:
+            continue
+        j = i - 1
+        while j >= 0 and chars[j] == " ":
+            j -= 1
+        k = i + 1
+        while k < len(chars) and chars[k] == " ":
+            k += 1
+        prev, nxt = chars[j] if j >= 0 else "", chars[k] if k < len(chars) else ""
+        if (_is_cjk_char(prev) or _is_cjk_char(nxt)) and not (c == "." and nxt.isdigit()):
+            chars[i] = _ZH_PUNCT_MAP[c]
+    out = "".join(chars)
+    return re.sub(r" *([，；：？！。（）]) *", r"\1", out).strip()
+
+
+def has_punct(s: str) -> bool:
+    return any(unicodedata.category(c).startswith("P") for c in s)
+
+
+def _strip_punct_space(s: str) -> str:
+    return "".join(c for c in s if unicodedata.category(c)[0] not in "PZC")
+
+
+def gemma_punct_result(orig: str, out: str) -> tuple[str, bool]:
+    """檢查 LLM 加標點的結果：只准增減標點與空白。回傳 (文字, 是否退回原文)。"""
+    out = " ".join(out.strip().split())
+    if not out or _strip_punct_space(out) != _strip_punct_space(orig):
+        return orig, True
+    return to_fullwidth_zh_punct(out), False
+
+
+def madlad_prompt(text: str, tgt: str) -> str:
+    return f"<2{tgt}> {text.strip()}"
+
+
+_TG_NAME = {"zh": ("Chinese", "zh-TW"), "en": ("English", "en")}
+
+
+def translategemma_prompt(text: str, src: str, tgt: str) -> str:
+    """TranslateGemma 模型卡規定的單一 user 訊息；指令與原文之間要空兩行。"""
+    (sn, sc), (tn, tc) = _TG_NAME[src], _TG_NAME[tgt]
+    return (f"You are a professional {sn} ({sc}) to {tn} ({tc}) translator. Your goal is to accurately convey the "
+            f"meaning and nuances of the original {sn} text while adhering to {tn} grammar, vocabulary, and cultural "
+            f"sensitivities.\nProduce only the {tn} translation, without any additional explanations or commentary. "
+            f"Please translate the following {sn} text into {tn}:\n\n\n{text.strip()}")
+
+
+def pctl(xs: list[float], q: float = 90) -> float | None:
+    if not xs:
+        return None
+    s = sorted(xs)
+    return round(s[min(len(s) - 1, max(0, int(np.ceil(q / 100 * len(s))) - 1))], 3)
+
+
+def pack_outputs(out: Path, log_path: Path | None = None) -> tuple[Path, str]:
+    """把 out 資料夾（與 log 檔，若存在）打包成 <out>.tar.gz；回傳 (路徑, sha256)。"""
+    out = Path(out)
+    dest = out.with_name(out.name + ".tar.gz")
+    tmp = dest.with_name(dest.name + ".tmp")
+    with tarfile.open(tmp, "w:gz") as tf:
+        tf.add(out, arcname=out.name)
+        if log_path and Path(log_path).is_file():
+            tf.add(log_path, arcname=f"{out.name}-log/{Path(log_path).name}")
+    tmp.replace(dest)
+    h = hashlib.sha256()
+    with open(dest, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return dest, h.hexdigest()
 
 
 # ---------------------------------------------------------------- 資料 ----
@@ -145,38 +369,42 @@ def _drop_punct(s: str) -> str:
     return "".join(c for c in s if unicodedata.category(c)[0] not in "PSZC" and not c.isspace())
 
 
-def norm_zh_ref(s: str) -> str:
+def norm_zh_ref(s: str, numnorm: bool = False) -> str:
     from livesub.core import textproc
-    return _drop_punct(_t2s(textproc.to_traditional(s, True)))
+    t = _t2s(textproc.to_traditional(s, True))
+    return _drop_punct(zh_numnorm(t) if numnorm else t)
 
 
-def norm_zh_hyp(s: str) -> str:
-    return _drop_punct(_t2s(s))
+def norm_zh_hyp(s: str, numnorm: bool = False) -> str:
+    t = _t2s(s)
+    return _drop_punct(zh_numnorm(t) if numnorm else t)
 
 
-def norm_en(s: str) -> str:
+def norm_en(s: str, numnorm: bool = False) -> str:
+    if numnorm:
+        s = en_numnorm(s)
     s = unicodedata.normalize("NFKC", s).lower()
     return " ".join(re.sub(r"[^a-z0-9' ]+", " ", s.replace("-", " ")).split())
 
 
-def asr_error(lang: str, ref: str, hyp: str) -> float | None:
+def asr_error(lang: str, ref: str, hyp: str, numnorm: bool = False) -> float | None:
     import jiwer
     if lang == "zh":
-        r, h = norm_zh_ref(ref), norm_zh_hyp(hyp)
+        r, h = norm_zh_ref(ref, numnorm), norm_zh_hyp(hyp, numnorm)
         fn = jiwer.cer
     else:
-        r, h = norm_en(ref), norm_en(hyp)
+        r, h = norm_en(ref, numnorm), norm_en(hyp, numnorm)
         fn = jiwer.wer
     return float(fn(r, h)) if r else None
 
 
-def asr_corpus(lang: str, refs: list[str], hyps: list[str]) -> float:
+def asr_corpus(lang: str, refs: list[str], hyps: list[str], numnorm: bool = False) -> float:
     import jiwer
     if lang == "zh":
-        pairs = [(norm_zh_ref(r), norm_zh_hyp(h)) for r, h in zip(refs, hyps)]
+        pairs = [(norm_zh_ref(r, numnorm), norm_zh_hyp(h, numnorm)) for r, h in zip(refs, hyps)]
         fn = jiwer.cer
     else:
-        pairs = [(norm_en(r), norm_en(h)) for r, h in zip(refs, hyps)]
+        pairs = [(norm_en(r, numnorm), norm_en(h, numnorm)) for r, h in zip(refs, hyps)]
         fn = jiwer.wer
     pairs = [p for p in pairs if p[0]]
     return float(fn([p[0] for p in pairs], [p[1] for p in pairs]))
@@ -225,7 +453,10 @@ def score_mt(srcs, hyps, refs, tgt: str, use_comet: bool, gpu: bool) -> tuple[di
     bleu = sacrebleu.corpus_bleu(hyps, [refs], tokenize=tok).score
     chrf = sacrebleu.corpus_chrf(hyps, [refs]).score
     per = [{"chrf": sacrebleu.sentence_chrf(h, [r]).score} for h, r in zip(hyps, refs)]
-    res = {"bleu": round(bleu, 2), "chrf": round(chrf, 2), "comet": None, "n": len(hyps)}
+    nn = zh_numnorm if tgt == "zh" else en_numnorm
+    chrf_nn = sacrebleu.corpus_chrf([nn(h) for h in hyps], [[nn(r) for r in refs]]).score
+    res = {"bleu": round(bleu, 2), "chrf": round(chrf, 2), "chrf_numnorm": round(chrf_nn, 2), "comet": None,
+           "n": len(hyps)}
     if comet_available(use_comet):
         out = _comet.predict([{"src": s, "mt": h, "ref": r} for s, h, r in zip(srcs, hyps, refs)],
                              batch_size=32, gpus=1 if gpu else 0, progress_bar=False, num_workers=1)
@@ -237,6 +468,33 @@ def score_mt(srcs, hyps, refs, tgt: str, use_comet: bool, gpu: bool) -> tuple[di
 
 def med(xs: list[float]) -> float | None:
     return round(statistics.median(xs), 3) if xs else None
+
+
+def asr_metrics(recs: list[dict]) -> dict:
+    """asr 記錄 → 各語言 CER/WER（含數字正規化）、中位與 p90 秒、語言判錯率、有標點句比例。"""
+    m, allsecs = {}, []
+    for lang, key in (("zh", "cer"), ("en", "wer")):
+        rs = [r for r in recs if r["dir"] == lang]
+        secs = [r["sec"] for r in rs if r["sec"] is not None]
+        allsecs += secs
+        dets = [r for r in rs if r["lang_det"] is not None]
+        m[lang] = {key: round(asr_corpus(lang, [r["ref"] for r in rs], [r["hyp"] for r in rs]), 4),
+                   key + "_numnorm": round(asr_corpus(lang, [r["ref"] for r in rs], [r["hyp"] for r in rs], True), 4),
+                   "n": len(rs), "median_sec": med(secs), "p90_sec": pctl(secs),
+                   "lang_error_det": round(sum(r["lang_det"] != lang for r in dets) / len(dets), 4) if dets else None,
+                   "lang_error_pp": round(sum(r["lang_pp"] != lang for r in rs) / len(rs), 4),
+                   "punct_rate": round(sum(has_punct(r["hyp"]) for r in rs if r["hyp"]) / max(1, sum(bool(r["hyp"]) for r in rs)), 4)}
+    m["p90_sec"] = pctl(allsecs)
+    return m
+
+
+def asr_rec(system: str, lang: str, it: dict, hyp: str, raw: str, lang_det, lang_pp, sec, error: str | None = None) -> dict:
+    rec = {"stage": "asr", "system": system, "dir": lang, "id": it["id"], "src": "", "ref": it["raw"][lang],
+           "hyp": hyp, "raw": raw, "lang_det": lang_det, "lang_pp": lang_pp, "sec": sec}
+    if error is not None:
+        return {**rec, "score": 1.0, "score_numnorm": 1.0, "error": error}
+    return {**rec, "score": asr_error(lang, it["raw"][lang], hyp),
+            "score_numnorm": asr_error(lang, it["raw"][lang], hyp, True)}
 
 
 # ---------------------------------------------------------------- Ollama ----
@@ -278,18 +536,18 @@ def ensure_ollama() -> str | None:
 
 def build_ollama(model: str):
     """拉模型並建立 translator（建構時會驗證權重 digest）；回傳 (translator|None, 原因)。"""
-    from livesub.core.translate import OllamaTranslator
-
+    cls = ollama_cls()
+    kind = "punct" if model == PUNCT_LLM else "translategemma" if model.startswith("translategemma") else "base"
     try:
         p = ollama_cli("pull", model, timeout=1800)
         if p.returncode != 0:
             return None, f"ollama pull 失敗：{(p.stderr or p.stdout).strip()[-200:]}"
-        tr = OllamaTranslator(model, OLLAMA_URL, timeout=60)
+        tr = cls[kind](model, OLLAMA_URL, timeout=60)
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
     try:  # 暖機：第一次呼叫要載入權重，給比較長的時限；不計入速度
         t, tr.timeout = tr.timeout, 600
-        tr.translate("Hello.", "en", "zh")
+        tr.punctuate("你好") if kind == "punct" else tr.translate("Hello.", "en", "zh")
         tr.timeout = t
     except Exception as e:
         return None, f"暖機失敗：{type(e).__name__}: {e}"
@@ -301,6 +559,189 @@ def stop_ollama(model: str) -> None:
         ollama_cli("stop", model, timeout=60)
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- 第二輪：引擎 ----
+
+_OLLAMA_CLS: dict = {}
+
+
+def ollama_cls() -> dict:
+    """依賴 livesub 的 Ollama 子類別（延後建立，讓純函式測試不需要 livesub 路徑）。"""
+    if not _OLLAMA_CLS:
+        from livesub.core.translate import OllamaTranslator, _post_json
+
+        class TranslateGemma(OllamaTranslator):
+            def _prompt(self, text, src, tgt, context):
+                return [{"role": "user", "content": translategemma_prompt(text, src, tgt)}]
+
+        class OllamaPunct(OllamaTranslator):
+            SYSTEM = ("You add punctuation to Chinese speech-recognition text. Insert full-width Chinese punctuation "
+                      "(，。？！、：；) only. Do not change, add, delete, reorder or translate any character. "
+                      "Output only the punctuated text.")
+
+            def punctuate(self, text: str) -> tuple[str, bool]:
+                data = _post_json(self.url + "/api/chat", {
+                    "model": self.model, "stream": False,
+                    "messages": [{"role": "system", "content": self.SYSTEM}, {"role": "user", "content": text}],
+                    "options": {"temperature": 0, "num_predict": 512}}, self.timeout)
+                return gemma_punct_result(text, data.get("message", {}).get("content", ""))
+
+        _OLLAMA_CLS.update(base=OllamaTranslator, translategemma=TranslateGemma, punct=OllamaPunct)
+    return _OLLAMA_CLS
+
+
+class MadladTranslator:
+    """madlad400-3b-mt 的 CT2 版；以 <2en>/<2zh> 前綴指定目標語言，en→zh 轉台灣正體。"""
+
+    name = "madlad400-3b-mt"
+
+    def __init__(self, ct2_dir: Path, spm_path: Path, device: str, compute_type: str):
+        import ctranslate2
+        import sentencepiece as spm
+
+        self._tr = ctranslate2.Translator(str(ct2_dir), device=device, compute_type=compute_type,
+                                          inter_threads=1, intra_threads=2)
+        self._sp = spm.SentencePieceProcessor(model_file=str(spm_path))
+
+    def translate(self, text, src, tgt, context=None) -> str:
+        from livesub.core import textproc
+
+        toks = [self._sp.id_to_piece(i) for i in self._sp.encode(madlad_prompt(text, tgt))] + ["</s>"]
+        res = self._tr.translate_batch([toks], beam_size=2, max_decoding_length=min(512, len(toks) * 3 + 20),
+                                       repetition_penalty=1.1)
+        out = self._sp.decode_pieces(res[0].hypotheses[0]).strip()
+        if tgt == "zh":
+            out = textproc.fix_spacing(textproc.to_traditional(out, True))
+        return textproc.collapse_repeats(out)
+
+    def close(self) -> None:
+        self._tr = self._sp = None
+
+
+class XlmrPunct:
+    """punct-xlmr（1-800-BAD-CODE，ONNX）：自行用 onnxruntime＋sentencepiece 推論，不執行 repo 內任何 .py。
+    介面依 punctuators 套件的 ONNX 匯出：input_ids → pre_preds, post_preds, cap_preds, sbd_preds。"""
+
+    def __init__(self, d: Path):
+        import onnxruntime as ort
+        import sentencepiece as spm
+        import yaml
+
+        cfg = yaml.safe_load((d / "config.yaml").read_text("utf-8"))
+        self.pre, self.post = cfg.get("pre_labels"), cfg.get("post_labels")
+        if not self.pre or not self.post:
+            raise ValueError("config.yaml 缺少 pre_labels/post_labels，格式與預期不同")
+        self.null, self.acr = cfg.get("null_token", "<NULL>"), cfg.get("acronym_token", "<ACRONYM>")
+        self.maxlen = int(cfg.get("max_length", 256))
+        self.sp = spm.SentencePieceProcessor(model_file=str(d / "sp.model"))
+        prov = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in ort.get_available_providers()]
+        self.sess = ort.InferenceSession(str(d / "model.onnx"), providers=prov)
+        self.inp = self.sess.get_inputs()[0].name
+        self.bos = self.sp.bos_id() if self.sp.bos_id() >= 0 else 0
+        self.eos = self.sp.eos_id() if self.sp.eos_id() >= 0 else 2
+
+    def punctuate(self, text: str) -> tuple[str, bool]:
+        ids, parts = self.sp.encode(text), []
+        step = self.maxlen - 2
+        for st in range(0, len(ids), step):
+            chunk = ids[st:st + step]
+            x = np.array([[self.bos, *chunk, self.eos]], dtype=np.int64)
+            res = self.sess.run(None, {self.inp: x})
+            pre, post, cap = res[0][0][1:-1], res[1][0][1:-1], res[2][0][1:-1]
+            for i, tid in enumerate(chunk):
+                piece = self.sp.id_to_piece(tid).replace("\u2581", " ")
+                chars = [c.upper() if k < len(cap[i]) and cap[i][k] else c for k, c in enumerate(piece.lstrip())]
+                lead = piece[:len(piece) - len(piece.lstrip())]
+                pl, po = self.pre[int(pre[i])], self.post[int(post[i])]
+                parts.append((pl if pl != self.null else "") + lead + "".join(chars)
+                             + (po if po not in (self.null, self.acr) else ""))
+        return gemma_punct_result(text, "".join(parts))
+
+
+def hf_token() -> str | None:
+    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if tok:
+        return tok
+    try:
+        from huggingface_hub import get_token
+        return get_token()
+    except Exception:
+        return None
+
+
+def hf_snapshot(spec, token: str | None, only: tuple[str, ...] | None = None) -> Path:
+    """只下載釘選 revision；回傳本機資料夾並確認必要檔案都在。"""
+    from huggingface_hub import snapshot_download
+
+    kw = {"allow_patterns": list(only)} if only else {
+        "ignore_patterns": ["consolidated.safetensors", "*.onnx", "*.h5", "*.msgpack", "*.gguf", "original/*"]}
+    d = Path(snapshot_download(spec.repo, revision=spec.revision, token=token, **kw))
+    missing = [f for f in spec.files if not (d / f).is_file()]
+    if missing:
+        raise RuntimeError(f"{spec.repo}@{spec.revision[:8]} 缺少檔案：{', '.join(missing)}")
+    return d
+
+
+def is_access_error(e: Exception) -> bool:
+    n = type(e).__name__
+    return n in ("GatedRepoError", "RepositoryNotFoundError") or any(c in str(e) for c in ("401", "403"))
+
+
+def build_asr2_engine(key: str, path: Path):
+    """回傳 fn(audio, lang)->text。依各模型卡的官方 transformers 範例；不使用 trust_remote_code。"""
+    import torch
+
+    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    if key == "cohere-transcribe":
+        from transformers import AutoProcessor, CohereAsrForConditionalGeneration
+
+        proc = AutoProcessor.from_pretrained(path)
+        model = CohereAsrForConditionalGeneration.from_pretrained(path, dtype=dtype, device_map="auto")
+
+        def run(audio, lang):
+            inp = proc(audio, sampling_rate=16000, return_tensors="pt", language=lang, punctuation=True)
+            inp.to(model.device, dtype=model.dtype)
+            out = model.generate(**inp, max_new_tokens=256)
+            try:
+                txt = proc.decode(out, skip_special_tokens=True, audio_chunk_index=inp.get("audio_chunk_index"),
+                                  language=lang)
+            except TypeError:
+                txt = proc.decode(out, skip_special_tokens=True)
+            return txt[0] if isinstance(txt, list) else txt
+    elif key == "voxtral-realtime":
+        from transformers import AutoProcessor, VoxtralRealtimeForConditionalGeneration
+
+        proc = AutoProcessor.from_pretrained(path)
+        model = VoxtralRealtimeForConditionalGeneration.from_pretrained(path, dtype=dtype, device_map="auto")
+
+        def run(audio, lang):
+            inp = proc(audio, return_tensors="pt")
+            inp = inp.to(model.device, dtype=model.dtype)
+            return proc.batch_decode(model.generate(**inp), skip_special_tokens=True)[0]
+    elif key == "nemotron-asr-stream":
+        from transformers import AutoModelForRNNT, AutoProcessor
+
+        proc = AutoProcessor.from_pretrained(path)
+        model = AutoModelForRNNT.from_pretrained(path, dtype=dtype, device_map="auto")
+        sr = proc.feature_extractor.sampling_rate
+
+        def run(audio, lang):
+            inp = proc(audio, sampling_rate=sr, language={"zh": "zh-CN", "en": "en-US"}[lang])
+            inp.to(model.device, dtype=model.dtype)
+            out = model.generate(**inp, return_dict_in_generate=True)
+            return proc.decode(out.sequences, skip_special_tokens=True)
+    else:
+        raise KeyError(key)
+
+    def timed(audio, lang):
+        torch.cuda.synchronize()
+        t = time.perf_counter()
+        txt = run(audio, lang)
+        torch.cuda.synchronize()
+        return txt, time.perf_counter() - t
+
+    return timed
 
 
 # ---------------------------------------------------------------- 主流程 ----
@@ -315,18 +756,19 @@ class Bench:
         self.use_comet = not a.no_comet
         self.unload = None  # LLM 翻完、評分前先卸載，避免 Ollama 與 COMET 同時佔記憶體
         self.cuda = False
-        self.results: dict = {"env": {}, "asr": {}, "mt": {}, "e2e": {}}
+        self.results: dict = {"env": {}, "asr": {}, "punct": {}, "mt": {}, "e2e": {}}
         self.asr_out: dict[str, dict[tuple[str, str], dict]] = {}
         self.items: list[dict] = []
         if a.resume and self.rpath.exists():
             self.results = json.loads(self.rpath.read_text("utf-8"))
+            self.results.setdefault("punct", {})
             env = self.results.get("env", {})
             if env.get("n") not in (None, a.n) or env.get("seed") not in (None, SEED):
                 sys.exit(f"--resume 的 n/seed 與既有結果不同（{env.get('n')}/{env.get('seed')}）")
             if self.spath.exists():
                 for line in self.spath.read_text("utf-8").splitlines():
                     r = json.loads(line)
-                    if r["stage"] == "asr":
+                    if r["stage"] in ("asr", "punct"):
                         self.asr_out.setdefault(r["system"], {})[(r["dir"], r["id"])] = r
         else:
             self.spath.write_text("", "utf-8")
@@ -379,8 +821,10 @@ class Bench:
             "commit": commit, "n": self.a.n, "seed": SEED, "speed_note": SPEED_NOTE,
             "packages": {p: ver(p) for p in ("faster-whisper", "ctranslate2", "openvino-genai", "sacrebleu", "jiwer",
                                              "unbabel-comet", "opencc-python-reimplemented", "huggingface_hub",
-                                             "torch")},
+                                             "torch", "transformers", "onnxruntime", "sentencepiece",
+                                             "mistral-common")},
             "ollama": ollama_v, "tiers": self.a.tiers, "llms": self.a.llms, "stages": sorted(self.stages),
+            "asr2": self.a.asr2, "punct_tier": self.a.punct_tier, "mt_extra": self.a.mt_extra,
             "comet": COMET_MODEL if self.use_comet else None,
             "deviations": ["OpenVINO 等級在 Colab 無 Intel GPU，改用 device=CPU", "FLEURS 為整句錄音（約 5-15 秒），"
                            "比實際 pipeline 的 6-8 秒切段長", "辨識語言用 auto，zh 句帶 ZH_PROMPT、en 句不帶（模擬 partial 已判對語言）"],
@@ -425,27 +869,16 @@ class Bench:
                     except Exception as e:
                         errors += 1
                         log(f"  辨識失敗 {lang}/{it['id']}：{e}")
-                        recs.append({"stage": "asr", "system": tier, "dir": lang, "id": it["id"], "src": "",
-                                     "ref": it["raw"][lang], "hyp": "", "raw": "", "lang_det": None, "lang_pp": None,
-                                     "sec": None, "score": 1.0, "error": str(e)})
+                        recs.append(asr_rec(tier, lang, it, "", "", None, None, None, error=str(e)))
                         continue
                     low_conf = ((r.no_speech_prob is not None and r.no_speech_prob > 0.5)
                                 or (r.avg_logprob is not None and r.avg_logprob < -0.8))
                     text = textproc.clean(r.text, confident=not low_conf, taiwan_phrases=True)
                     lang_pp = textproc.detect_lang(text, r.language) if text else (r.language or "zh")
-                    err = asr_error(lang, it["raw"][lang], text)
-                    recs.append({"stage": "asr", "system": tier, "dir": lang, "id": it["id"], "src": "",
-                                 "ref": it["raw"][lang], "hyp": text, "raw": r.text, "lang_det": r.language,
-                                 "lang_pp": lang_pp, "sec": round(r.seconds, 3), "score": err})
+                    recs.append(asr_rec(tier, lang, it, text, r.text, r.language, lang_pp, round(r.seconds, 3)))
             m = {"status": "done", "model": p.asr_model, "backend": p.asr_backend, "device": device,
                  "compute_type": p.asr_compute_type or None, "beam": p.beam_final, "deviation": note,
-                 "errors": errors, "speed_note": SPEED_NOTE}
-            for lang, key in (("zh", "cer"), ("en", "wer")):
-                rs = [r for r in recs if r["dir"] == lang]
-                m[lang] = {key: round(asr_corpus(lang, [r["ref"] for r in rs], [r["hyp"] for r in rs]), 4),
-                           "n": len(rs), "median_sec": med([r["sec"] for r in rs if r["sec"] is not None]),
-                           "lang_error_det": round(sum(r["lang_det"] != lang for r in rs) / len(rs), 4),
-                           "lang_error_pp": round(sum(r["lang_pp"] != lang for r in rs) / len(rs), 4)}
+                 "errors": errors, "speed_note": SPEED_NOTE, **asr_metrics(recs)}
             self.add_samples(recs)
             self.asr_out[tier] = {(r["dir"], r["id"]): r for r in recs}
             self.results["asr"][tier] = m
@@ -454,6 +887,233 @@ class Bench:
             self.results["asr"][tier] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
         finally:
             del eng
+            free_memory()
+            self.save()
+
+    # ---- A2 候選辨識（asr2）----
+    def asr2_skip(self, key: str, reason: str) -> None:
+        log(f"[asr2] {key} 略過：{reason}")
+        self.results["asr"][key] = {"status": "skipped", "reason": reason, "asr2": True}
+        self.save()
+
+    def asr2_stage(self) -> None:
+        for key in self.a.asr2:
+            self.asr2_model(key)
+
+    def asr2_model(self, key: str) -> None:
+        from livesub import models
+        from livesub.core import textproc
+
+        if self.done("asr", key):
+            log(f"[asr2] {key} 已完成，略過")
+            return
+        if self.a.smoke:
+            return self.asr2_skip(key, "--smoke 不跑 asr2")
+        bad = models.check_policy()
+        if bad:
+            self.results["asr"][key] = {"status": "error", "reason": "模型 registry 不合規：" + "; ".join(bad), "asr2": True}
+            return self.save()
+        spec = models.BENCH_CANDIDATES[key]
+        if not self.cuda:
+            return self.asr2_skip(key, "沒有 CUDA")
+        token = hf_token()
+        if key == "cohere-transcribe" and not token:
+            return self.asr2_skip(key, "沒有 HF_TOKEN（gated 模型：需在 HF 同意條款並設定 HF_TOKEN）")
+        if key == "voxtral-realtime":
+            try:
+                import torch
+                gib = torch.cuda.get_device_properties(0).total_memory / 2 ** 30
+            except Exception as e:
+                return self.asr2_skip(key, f"無法讀取 GPU 記憶體：{e}")
+            if gib < VOXTRAL_MIN_GIB:
+                return self.asr2_skip(key, f"GPU 記憶體 {gib:.1f} GiB < 需求 16 GB（請用 L4 以上）")
+        log(f"[asr2] {key}：{spec.repo}@{spec.revision[:8]}")
+        fn = None
+        try:
+            try:
+                path = hf_snapshot(spec, token)
+            except Exception as e:
+                if is_access_error(e):
+                    return self.asr2_skip(key, f"無法下載（gated 未同意或 token 無權限）：{type(e).__name__}")
+                raise
+            try:
+                fn = build_asr2_engine(key, path)
+            except ImportError as e:
+                return self.asr2_skip(key, f"依賴未安裝或版本過舊（見 requirements-bench.txt）：{e}")
+            fn(load_wav(self.items[0]["wav"]["en"]), "en")  # 暖機
+            recs, errors = [], 0
+            for lang in ("zh", "en"):
+                for it in self.items:
+                    audio = load_wav(it["wav"][lang])
+                    try:
+                        raw, sec = fn(audio, lang)
+                    except Exception as e:
+                        errors += 1
+                        log(f"  辨識失敗 {lang}/{it['id']}：{e}")
+                        recs.append(asr_rec(key, lang, it, "", "", None, None, None, error=str(e)))
+                        continue
+                    text = textproc.clean(raw, confident=True, taiwan_phrases=True)
+                    recs.append(asr_rec(key, lang, it, text, raw, None, textproc.detect_lang(text, lang) if text else lang,
+                                        round(sec, 3)))
+            self.results["asr"][key] = {
+                "status": "done", "asr2": True, "model": f"{spec.repo}@{spec.revision[:8]}", "backend": "transformers",
+                "device": "cuda", "compute_type": str(getattr(fn, "dtype", None) or "bf16/fp16"), "beam": None,
+                "deviation": "辨識語言由程式指定（cohere/nemotron）或模型自判（voxtral）；模型自帶標點保留",
+                "errors": errors, "speed_note": SPEED_NOTE, **asr_metrics(recs)}
+            self.add_samples(recs)
+            self.asr_out[key] = {(r["dir"], r["id"]): r for r in recs}
+        except Exception as e:
+            log(f"[asr2] {key} 失敗：{type(e).__name__}: {e}")
+            self.results["asr"][key] = {"status": "error", "reason": f"{type(e).__name__}: {e}", "asr2": True}
+        finally:
+            del fn
+            free_memory()
+            self.save()
+
+    # ---- P 標點還原 ----
+    def punct_stage(self) -> None:
+        from livesub import models
+
+        src = self.a.punct_tier
+        methods = [("punct-xlmr", self.make_xlmr), (f"punct-{PUNCT_LLM}", self.make_gemma_punct)]
+        for name, make in methods:
+            key = f"{src}+{name}"
+            if self.done("punct", key):
+                log(f"[punct] {key} 已完成，略過")
+                continue
+            if not self.ensure_asr(src):
+                self.results["punct"][key] = {"status": "skipped", "reason": f"{src} 沒有辨識輸出（asr 略過或失敗）"}
+                self.save()
+                continue
+            log(f"[punct] {key}")
+            closer = None
+            try:
+                apply, closer, reason = make(models)
+                if apply is None:
+                    log(f"  略過：{reason}")
+                    self.results["punct"][key] = {"status": "skipped", "reason": reason}
+                    continue
+                self.run_punct(key, src, apply)
+            except Exception as e:
+                log(f"  {key} 失敗：{type(e).__name__}: {e}")
+                self.results["punct"][key] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
+            finally:
+                if closer:
+                    closer()
+                free_memory()
+                self.save()
+
+    def run_punct(self, key: str, src: str, apply) -> None:
+        base, recs, secs, fallbacks = self.asr_out[src], [], [], 0
+        apply("你好")  # 暖機
+        for lang in ("zh", "en"):
+            for it in self.items:
+                a = base.get((lang, it["id"]))
+                if a is None:
+                    continue
+                r = {**a, "stage": "punct", "system": key, "src": a["hyp"]}
+                if lang == "zh" and a["hyp"].strip():
+                    t = time.perf_counter()
+                    out, fb = apply(a["hyp"])
+                    r["sec"] = round(time.perf_counter() - t, 3)
+                    secs.append(r["sec"])
+                    fallbacks += fb
+                    r["hyp"], r["fallback"] = out, fb
+                    r["score"], r["score_numnorm"] = asr_error("zh", it["raw"]["zh"], out), \
+                        asr_error("zh", it["raw"]["zh"], out, True)
+                else:
+                    r["sec"] = None
+                recs.append(r)
+        zh = [r for r in recs if r["dir"] == "zh" and r["hyp"]]
+        before = [base[("zh", r["id"])]["hyp"] for r in zh]
+        self.results["punct"][key] = {
+            "status": "done", "source": src, "n": len(secs), "median_sec": med(secs), "p90_sec": pctl(secs),
+            "fallback_to_original": fallbacks, "speed_note": SPEED_NOTE,
+            "punct_rate_before": round(sum(has_punct(x) for x in before) / max(1, len(before)), 4),
+            "punct_rate_after": round(sum(has_punct(r["hyp"]) for r in zh) / max(1, len(zh)), 4),
+            "cer": round(asr_corpus("zh", [r["ref"] for r in zh], [r["hyp"] for r in zh]), 4)}
+        self.add_samples(recs)
+        self.asr_out[key] = {(r["dir"], r["id"]): r for r in recs}
+
+    def make_xlmr(self, models):
+        if self.a.smoke:
+            return None, None, "--smoke 不下載大型模型"
+        try:
+            d = hf_snapshot(models.BENCH_CANDIDATES["punct-xlmr"], None,
+                            only=models.BENCH_CANDIDATES["punct-xlmr"].files)
+            return XlmrPunct(d).punctuate, None, None
+        except ImportError as e:
+            return None, None, f"依賴未安裝：{e}"
+        except ValueError as e:
+            return None, None, str(e)
+
+    def make_gemma_punct(self, models):
+        if self.a.smoke:
+            return None, None, "--smoke 不跑 LLM"
+        why = ensure_ollama()
+        if why:
+            return None, None, why
+        release_comet()
+        tr, reason = build_ollama(PUNCT_LLM)
+        if tr is None:
+            return None, None, reason
+        return tr.punctuate, lambda: stop_ollama(PUNCT_LLM), None
+
+    # ---- madlad400-3b-mt ----
+    def convert_madlad(self, src_dir: Path, quant: str) -> Path:
+        from livesub import models
+
+        spec = models.BENCH_CANDIDATES["madlad400-3b-mt"]
+        dest = Path(self.a.cache).expanduser() / "ct2" / f"madlad400-3b-mt@{spec.revision[:12]}-{quant}"
+        if (dest / "model.bin").is_file():
+            return dest
+        tmp = dest.with_name(dest.name + ".partial")
+        shutil.rmtree(tmp, ignore_errors=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        exe = shutil.which("ct2-transformers-converter")
+        cmd = [exe] if exe else [sys.executable, "-m", "ctranslate2.converters.transformers"]
+        log(f"轉 CT2（{quant}）：{src_dir.name} → {dest.name}（需數分鐘與約 12 GB 磁碟）")
+        subprocess.run([*cmd, "--model", str(src_dir), "--output_dir", str(tmp), "--quantization", quant,
+                        "--low_cpu_mem_usage", "--copy_files", "spiece.model"], check=True)
+        shutil.rmtree(dest, ignore_errors=True)
+        tmp.rename(dest)
+        return dest
+
+    def madlad_stage(self) -> None:
+        from livesub import models
+
+        name = "madlad400-3b-mt"
+        if name not in self.a.mt_extra or self.done("mt", name):
+            return
+        log(f"[mt] {name}")
+        tr = None
+        try:
+            if models.check_policy():
+                raise RuntimeError("模型 registry 不合規")
+            spec = models.BENCH_CANDIDATES[name]
+            try:
+                src = hf_snapshot(spec, hf_token(), only=("config.json", "model.safetensors", "spiece.model",
+                                                          "tokenizer.json"))
+            except Exception as e:
+                if is_access_error(e):
+                    self.results["mt"][name] = {"status": "skipped", "reason": f"無法下載：{type(e).__name__}"}
+                    return
+                raise
+            quant, dev = ("float16", "cuda") if self.cuda else ("int8", "cpu")
+            ct2 = self.convert_madlad(src, quant)
+            tr = MadladTranslator(ct2, src / "spiece.model", dev, quant)
+            self.unload = tr.close
+            self.mt_system(name, tr)
+        except ImportError as e:
+            self.results["mt"][name] = {"status": "skipped", "reason": f"依賴未安裝：{e}"}
+        except Exception as e:
+            log(f"[mt] {name} 失敗：{type(e).__name__}: {e}")
+            self.results["mt"][name] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
+        finally:
+            self.unload = None
+            if tr:
+                tr.close()
+            del tr
             free_memory()
             self.save()
 
@@ -502,7 +1162,7 @@ class Bench:
             for it, s, h, r, p in zip(self.items, srcs, hyps, refs, per):
                 recs.append({"stage": "mt", "system": name, "dir": d, "id": it["id"], "src": s, "ref": r, "hyp": h,
                              "score": p["chrf"], **({"comet": p["comet"]} if "comet" in p else {})})
-        m["median_sec"] = med(secs_all)
+        m["median_sec"], m["p90_sec"] = med(secs_all), pctl(secs_all)
         self.add_samples(recs)
         self.results["mt"][name] = m
 
@@ -525,6 +1185,7 @@ class Bench:
                 del tr
                 free_memory()
                 self.save()
+        self.madlad_stage()
         self.llm_loop("mt", self.mt_system)
         release_comet()
 
@@ -597,7 +1258,7 @@ class Bench:
             for it, pr, h, r, ts, p in zip(self.items, pairs, hyps, refs, true_src, per):
                 recs.append({"stage": "e2e", "system": key, "dir": d, "id": it["id"], "src": pr[0], "true_src": ts,
                              "ref": r, "hyp": h, "score": p["chrf"], **({"comet": p["comet"]} if "comet" in p else {})})
-        m["median_sec"] = med(secs_all)
+        m["median_sec"], m["p90_sec"] = med(secs_all), pctl(secs_all)
         self.add_samples(recs)
         self.results["e2e"][key] = m
 
@@ -606,30 +1267,45 @@ class Bench:
             self.asr_tier(tier)
         return tier in self.asr_out
 
+    def e2e_sources(self) -> list[str]:
+        """端到端的辨識來源：各等級、asr2 系統、標點還原版本。"""
+        keys = list(self.a.tiers)
+        keys += [k for k in self.a.asr2 if "asr2" in self.stages or k in self.asr_out or self.done("asr", k)]
+        keys += [f"{self.a.punct_tier}+{n}" for n in ("punct-xlmr", f"punct-{PUNCT_LLM}")
+                 if "punct" in self.stages or f"{self.a.punct_tier}+{n}" in self.asr_out]
+        return keys
+
     def e2e_stage(self) -> None:
         from livesub import models
 
         todo = []
-        for tier in self.a.tiers:
-            key = f"{tier}+quickmt"
+        for src in self.e2e_sources():
+            key = f"{src}+quickmt"
             if self.done("e2e", key):
                 continue
-            if not self.ensure_asr(tier):
-                self.results["e2e"][key] = {"status": "skipped", "reason": "沒有辨識輸出（asr 略過或失敗）"}
+            if src in self.a.tiers:
+                ok = self.ensure_asr(src)
+                why = "沒有辨識輸出（asr 略過或失敗）"
+            else:
+                ok = src in self.asr_out
+                r = self.results["asr"].get(src) or self.results["punct"].get(src) or {}
+                why = f"沒有辨識輸出（{r.get('status', '未執行')}：{r.get('reason', '')}）"
+            if not ok:
+                self.results["e2e"][key] = {"status": "skipped", "reason": why}
                 self.save()
                 continue
-            todo.append(tier)
+            todo.append(src)
         if todo:
             for k in ("mt-zh-en", "mt-en-zh"):
                 models.download(k, progress=log)
             tr = None
             try:
                 tr = self.quickmt()
-                for tier in todo:
-                    key = f"{tier}+quickmt"
+                for src in todo:
+                    key = f"{src}+quickmt"
                     log(f"[e2e] {key}")
                     try:
-                        self.e2e_system(key, tr, tier)
+                        self.e2e_system(key, tr, src)
                     except Exception as e:
                         log(f"  {key} 失敗：{type(e).__name__}: {e}")
                         self.results["e2e"][key] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
@@ -685,6 +1361,10 @@ class Bench:
         if "asr" in self.stages:
             for t in self.a.tiers:
                 self.asr_tier(t)
+        if "asr2" in self.stages:
+            self.asr2_stage()
+        if "punct" in self.stages:
+            self.punct_stage()
         if "mt" in self.stages:
             self.mt_stage()
         if "e2e" in self.stages:
@@ -694,6 +1374,12 @@ class Bench:
         (self.out / "summary.md").write_text(text, "utf-8")
         log("\n" + text)
         log(f"BENCH_DONE {self.out}")
+        try:
+            tgz, sha = pack_outputs(self.out, Path(self.a.log) if self.a.log else None)
+            log(f"已打包：{tgz}")
+            log(f"sha256：{sha}（下載後可先確認再關執行階段）")
+        except Exception as e:
+            log(f"打包失敗：{type(e).__name__}: {e}")
 
 
 # ---------------------------------------------------------------- 摘要 ----
@@ -721,49 +1407,74 @@ def _examples(recs: list[dict], higher_is_worse: bool, fields: list[tuple[str, s
     return out
 
 
+def _over(p90, limit: float) -> str:
+    return "-" if p90 is None else (f"超過（>{limit}s）" if p90 > limit else f"符合（≤{limit}s）")
+
+
 def make_summary(results: dict, spath: Path) -> str:
     samples = [json.loads(l) for l in spath.read_text("utf-8").splitlines() if l.strip()]
     env = results.get("env", {})
     L = ["# live-subtitle 準確度測試", "",
          f"- GPU：{env.get('gpu')}；commit：{env.get('commit')}；每語言 n={env.get('n')}；seed={env.get('seed')}",
-         f"- 速度欄位為{SPEED_NOTE}；OpenVINO 等級在 Colab 以 CPU 執行（非 Intel GPU）。", ""]
+         f"- 速度欄位為{SPEED_NOTE}；OpenVINO 等級在 Colab 以 CPU 執行（非 Intel GPU）。",
+         f"- 速度門檻（即時字幕硬限制，以 Colab 的 p90 比對，僅供參考）：辨識每段 ≤{ASR_P90_LIMIT}s、翻譯每句 ≤{MT_P90_LIMIT}s。",
+         "- 「數字正規化」欄＝中文數字（二十三、一百零五、三點五、百分之十）與英文數字詞（twenty three）先轉成阿拉伯數字再計分；"
+         "未標示者為原始分數。", ""]
 
     def by(stage, system):
         return [r for r in samples if r["stage"] == stage and r["system"] == system]
 
     # A
-    L += ["## A. 辨識（final 辨識＋textproc.clean）", "",
-          "| 等級 | 模型 | 裝置 | zh CER | en WER | zh 中位秒 | en 中位秒 | 語言判錯 zh/en（pipeline 判斷） | 備註 |",
-          "|---|---|---|---|---|---|---|---|---|"]
+    L += ["## A. 辨識（final 辨識＋textproc.clean；含第二輪候選 asr2）", "",
+          "| 系統 | 模型 | 裝置 | zh CER | zh CER 數字正規化 | en WER | en WER 數字正規化 | zh 中位/p90 秒 | en 中位/p90 秒 | "
+          "速度門檻（p90） | zh 有標點句比例 | 語言判錯 zh/en（pipeline 判斷） | 備註 |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     ok = {k: v for k, v in results["asr"].items() if v.get("status") == "done"}
     for k, v in results["asr"].items():
         if v.get("status") != "done":
-            L.append(f"| {k} | - | - | - | - | - | - | - | {v.get('status')}：{v.get('reason', '')} |")
+            L.append(f"| {k} | - | - | - | - | - | - | - | - | - | - | - | {v.get('status')}：{v.get('reason', '')} |")
             continue
-        L.append(f"| {k} | {v['model']} | {v['device']}/{v['compute_type'] or '-'} | {_f(v['zh']['cer'], True)} | "
-                 f"{_f(v['en']['wer'], True)} | {_f(v['zh']['median_sec'])} | {_f(v['en']['median_sec'])} | "
-                 f"{_f(v['zh']['lang_error_pp'], True)} / {_f(v['en']['lang_error_pp'], True)} | {v['deviation'] or ''} |")
+        z, e = v["zh"], v["en"]
+        L.append(f"| {k} | {v['model']} | {v['device']}/{v['compute_type'] or '-'} | {_f(z['cer'], True)} | "
+                 f"{_f(z.get('cer_numnorm'), True)} | {_f(e['wer'], True)} | {_f(e.get('wer_numnorm'), True)} | "
+                 f"{_f(z['median_sec'])} / {_f(z.get('p90_sec'))} | {_f(e['median_sec'])} / {_f(e.get('p90_sec'))} | "
+                 f"{_over(v.get('p90_sec'), ASR_P90_LIMIT)} | {_f(z.get('punct_rate'), True)} | "
+                 f"{_f(z['lang_error_pp'], True)} / {_f(e['lang_error_pp'], True)} | {v['deviation'] or ''} |")
     if ok:
         worst = max(ok, key=lambda k: ok[k]["zh"]["cer"] + ok[k]["en"]["wer"])
-        L += ["", f"### A 錯例（最弱等級 {worst}，最差 20% 內等距 5 句）", ""]
+        L += ["", f"### A 錯例（最弱系統 {worst}，最差 20% 內等距 5 句）", ""]
         L += _examples(by("asr", worst), True, [("參考", "ref"), ("辨識", "hyp"), ("原始輸出", "raw")])
+
+    # P
+    if results.get("punct"):
+        L += ["", "## P. 標點還原（Breeze 輸出補標點；端到端比較見 C）", "",
+              "| 系統 | 加標點每句 中位/p90 秒 | 有標點句比例 前→後 | 退回原文次數 | zh CER | 備註 |", "|---|---|---|---|---|---|"]
+        for k, v in results["punct"].items():
+            if v.get("status") != "done":
+                L.append(f"| {k} | - | - | - | - | {v.get('status')}：{v.get('reason', '')} |")
+                continue
+            L.append(f"| {k} | {_f(v['median_sec'])} / {_f(v['p90_sec'])} | {_f(v['punct_rate_before'], True)} → "
+                     f"{_f(v['punct_rate_after'], True)} | {v['fallback_to_original']} | {_f(v['cer'], True)} | "
+                     f"{SPEED_NOTE} |")
 
     # B / C
     def table(title, section, stage, note):
         rows = results[section]
         L.extend(["", f"## {title}", "", note, "",
-                  "| 系統 | zh→en BLEU | chrF | COMET | en→zh BLEU | chrF | COMET | 中位秒 | 備註 |",
-                  "|---|---|---|---|---|---|---|---|---|"])
+                  "| 系統 | zh→en BLEU | chrF | chrF 數字正規化 | COMET | en→zh BLEU | chrF | chrF 數字正規化 | COMET | "
+                  "中位秒 | p90 秒 | 速度門檻（p90） | 備註 |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|---|---|"])
         good = {}
         for k, v in rows.items():
             if v.get("status") != "done":
-                L.append(f"| {k} | - | - | - | - | - | - | - | {v.get('status')}：{v.get('reason', '')} |")
+                L.append(f"| {k} | - | - | - | - | - | - | - | - | - | - | - | {v.get('status')}：{v.get('reason', '')} |")
                 continue
             good[k] = v
             a, b = v["zh-en"], v["en-zh"]
-            L.append(f"| {k} | {_f(a['bleu'], nd=1)} | {_f(a['chrf'], nd=1)} | {_f(a['comet'], nd=3)} | "
-                     f"{_f(b['bleu'], nd=1)} | {_f(b['chrf'], nd=1)} | {_f(b['comet'], nd=3)} | "
-                     f"{_f(v['median_sec'])} | |")
+            L.append(f"| {k} | {_f(a['bleu'], nd=1)} | {_f(a['chrf'], nd=1)} | {_f(a.get('chrf_numnorm'), nd=1)} | "
+                     f"{_f(a['comet'], nd=3)} | {_f(b['bleu'], nd=1)} | {_f(b['chrf'], nd=1)} | "
+                     f"{_f(b.get('chrf_numnorm'), nd=1)} | {_f(b['comet'], nd=3)} | {_f(v['median_sec'])} | "
+                     f"{_f(v.get('p90_sec'))} | {_over(v.get('p90_sec'), MT_P90_LIMIT)} | |")
         if good:
             worst = min(good, key=lambda k: good[k]["zh-en"]["chrf"] + good[k]["en-zh"]["chrf"])
             L.extend(["", f"### {title[0]} 錯例（最弱系統 {worst}，chrF 最差 20% 內等距 5 句）", ""])
@@ -774,6 +1485,7 @@ def make_summary(results: dict, spath: Path) -> str:
 
     table("B. 純文字翻譯（輸入為正確原文）", "mt", "mt", "zh→en 原文為 zh 轉台灣正體；en→zh 參考為 zh 轉台灣正體。")
     table("C. 端到端（辨識輸出 → 翻譯）", "e2e", "e2e", "翻譯方向依 pipeline 的語言判斷；參考同 B；COMET 的 src 用真實原文。"
+          "速度欄位只計翻譯。含 asr2 系統＋quickmt、標點還原版本（nvidia-high+punct-*+quickmt）與 nvidia-high+quickmt 對照；"
           "最後一列（若有）為 B 中 COMET 最高的 LLM 搭配 nvidia-high 辨識。")
     return "\n".join(L) + "\n"
 
@@ -781,28 +1493,45 @@ def make_summary(results: dict, spath: Path) -> str:
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="live-subtitle Colab 準確度測試")
     ap.add_argument("--n", type=int, default=250, help="每語言抽樣句數")
-    ap.add_argument("--stages", default="asr,mt,e2e")
-    ap.add_argument("--tiers", default="all", help="逗號分隔；all＝全部 7 級")
+    ap.add_argument("--stages", default="asr,asr2,punct,mt,e2e")
+    ap.add_argument("--tiers", default="all", help="逗號分隔；all＝全部 7 級（asr2 不受影響）")
+    ap.add_argument("--asr2", default=DEFAULT_ASR2, help="第二輪候選辨識模型（逗號分隔；空字串＝不測）")
+    ap.add_argument("--punct-tier", default="nvidia-high", help="標點還原的辨識來源等級")
+    ap.add_argument("--mt-extra", default="madlad400-3b-mt", help="額外的純文字翻譯系統（空字串＝不測）")
     ap.add_argument("--llms", default=DEFAULT_LLMS, help="逗號分隔；空字串＝不測 LLM")
     ap.add_argument("--out", default="bench-out")
+    ap.add_argument("--log", default="", help="log 檔路徑；結束打包時一併放入 <out>.tar.gz")
     ap.add_argument("--resume", action="store_true", help="跳過 results.json 中已完成的項目")
-    ap.add_argument("--smoke", action="store_true", help="極小規模自測：n=3、cpu-low＋quickmt、不跑 LLM 與 COMET")
+    ap.add_argument("--smoke", action="store_true",
+                    help="極小規模自測：n=3、cpu-low＋quickmt、不跑 LLM／COMET／asr2／madlad／punct-xlmr")
     ap.add_argument("--no-comet", action="store_true")
     ap.add_argument("--cpu-only", action="store_true", help="不用 CUDA（nvidia 等級會略過）")
     ap.add_argument("--cache", default="~/.cache/livesub-bench", help="FLEURS 音檔與 livesub 模型的快取位置")
     a = ap.parse_args(argv)
     if a.smoke:
         a.n, a.tiers, a.llms, a.no_comet, a.cpu_only = 3, "cpu-low", "", True, True
+        a.asr2, a.mt_extra, a.punct_tier = "", "", "cpu-low"
     a.stages = [s for s in a.stages.split(",") if s]
-    bad = set(a.stages) - {"asr", "mt", "e2e"}
+    bad = set(a.stages) - {"asr", "asr2", "punct", "mt", "e2e"}
     if bad:
         ap.error(f"未知的 stage：{bad}")
     os.environ.setdefault("LIVESUB_HOME", str(Path(a.cache).expanduser() / "livesub-home"))
+    from livesub import models
     from livesub.profiles import PROFILES
     a.tiers = list(PROFILES) if a.tiers == "all" else [t for t in a.tiers.split(",") if t]
     unknown = set(a.tiers) - set(PROFILES)
     if unknown:
         ap.error(f"未知的等級：{unknown}")
+    if a.punct_tier not in PROFILES:
+        ap.error(f"未知的 --punct-tier：{a.punct_tier}")
+    a.asr2 = [m.strip() for m in a.asr2.split(",") if m.strip()]
+    unknown = {m for m in a.asr2 if models.BENCH_CANDIDATES.get(m) is None
+               or models.BENCH_CANDIDATES[m].kind != "bench-asr-hf"}
+    if unknown:
+        ap.error(f"未知的 asr2 模型：{unknown}")
+    a.mt_extra = [m.strip() for m in a.mt_extra.split(",") if m.strip()]
+    if set(a.mt_extra) - {"madlad400-3b-mt"}:
+        ap.error(f"未知的 --mt-extra：{set(a.mt_extra) - {'madlad400-3b-mt'}}")
     a.llms = [m.strip() for m in a.llms.split(",") if m.strip()]
     return a
 
