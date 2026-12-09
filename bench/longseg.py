@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 SR = 16000
 ASR_MT_LIMIT_S = 1.5
 MT_LIMIT_S = 0.5
+OVER_RATIO_LIMIT = 0.10
 
 
 # ---------------------------------------------------------------- 串流 ----
@@ -78,8 +79,10 @@ def build_streams(items: list[dict], lang: str, target_s: float = 60.0, gap_s: t
             pos = len(g)
         a = np.asarray(_item_audio(it, lang), np.float32)
         raw = it["raw"]
-        src = it.get("zh_trad", raw["zh"]) if lang == "zh" else raw["en"]
-        refs.append(RefSentence(pos / SR, (pos + len(a)) / SR, raw[lang], src, raw[tgt]))
+        trad = it.get("zh_trad", raw["zh"])
+        src = trad if lang == "zh" else raw["en"]
+        ref_tr = trad if tgt == "zh" else raw["en"]  # 目標為中文時一律用繁體參考（與 colab_bench.mt_refs 一致）
+        refs.append(RefSentence(pos / SR, (pos + len(a)) / SR, raw[lang], src, ref_tr))
         parts.append(a)
         pos += len(a)
         g = silence()
@@ -158,26 +161,32 @@ def _default_norms(lang: str):
     return (cb.norm_zh_ref, cb.norm_zh_hyp) if lang == "zh" else (cb.norm_en, cb.norm_en)
 
 
-def _hyp_units(text: str, lang: str, norm) -> list[tuple[str, str]]:
-    """回傳 [(比對用 key, 原文片段)]；沒有 key 的字元（標點、空白）併入前一個單位。"""
-    units: list[tuple[str, str]] = []
+def _units(text: str, lang: str, norm) -> tuple[list[str], list[tuple[str, int]]]:
+    """共用 tokenizer（參考端與假設端都用）。回傳 (groups, units)。
+
+    groups：原文片段（zh 一字、en 一詞；沒有 key 的標點／空白併入前一片段）。
+    units：[(比對 key, 所屬 group 索引)]；正規化後一個詞變成多個 key（hands-free→"hands free"、3.5→"3 5"）時展開成多個 unit。
+    """
+    groups: list[str] = []
+    units: list[tuple[str, int]] = []
     lead = ""
-    if lang == "zh":
-        pieces = [(c, c) for c in text]
-    else:
-        pieces = [(w, w) for w in text.split()]
-    for raw, orig in pieces:
-        key = norm(raw)
-        if lang == "en":
-            key = key.strip()
-        if key:
-            units.append((key, lead + orig))
+    for piece in (list(text) if lang == "zh" else text.split()):
+        keys = [k for k in norm(piece).split()] if lang == "en" else [c for c in norm(piece) if not c.isspace()]
+        if keys:
+            groups.append(lead + piece)
             lead = ""
-        elif units:
-            units[-1] = (units[-1][0], units[-1][1] + orig)
+            units += [(k, len(groups) - 1) for k in keys]
+        elif groups:
+            groups[-1] += piece
         else:
-            lead += orig
-    return units
+            lead += piece
+    return groups, units
+
+
+def _ref_keys(text: str, lang: str, norm) -> list[str]:
+    if lang == "zh":  # 整句正規化（繁簡／詞彙轉換需要上下文），再逐字
+        return [c for c in norm(text) if not c.isspace()]
+    return [k for k, _ in _units(text, lang, norm)[1]]
 
 
 def align_sentences(hyp_text: str, refs: list[str], lang: str, norm_ref=None, norm_hyp=None) -> list[str]:
@@ -185,17 +194,16 @@ def align_sentences(hyp_text: str, refs: list[str], lang: str, norm_ref=None, no
 
     做法：把所有參考句的 token 串成一條，與譯文 token 做一次完整 Levenshtein DP（O(M·N)），回溯最佳路徑；
     路徑離開各參考句最後一個 token 所在列時所在的欄，就是該句的譯文邊界（句界處多出來的譯文詞歸給下一句）。
-    因為最佳路徑在每個句界都有確定的欄位，總成本等於「自由選邊界、各句編輯距離相加」的最小值。
-    lang="zh" 以字為單位，"en" 以詞為單位。回傳每個參考句對應的譯文片段（保留原文字元）。
+    lang="zh" 以字為單位，"en" 以詞為單位；兩端用同一個 tokenizer，一詞展開成多個 token 時，
+    該詞整個歸給「第一個 token 所在」的那一段。回傳每個參考句對應的譯文片段（保留原文字元）。
     """
     d_ref, d_hyp = _default_norms(lang) if norm_ref is None or norm_hyp is None else (norm_ref, norm_hyp)
     ref_tok: list[str] = []
     ends: list[int] = []
     for r in refs:
-        s = d_ref(r)
-        ref_tok += list(s) if lang == "zh" else s.split()
+        ref_tok += _ref_keys(r, lang, d_ref)
         ends.append(len(ref_tok))
-    units = _hyp_units(hyp_text, lang, d_hyp)
+    groups, units = _units(hyp_text, lang, d_hyp)
     hk = [u[0] for u in units]
     m, n = len(ref_tok), len(hk)
     D = np.zeros((m + 1, n + 1), np.int32)
@@ -223,33 +231,70 @@ def align_sentences(hyp_text: str, refs: list[str], lang: str, norm_ref=None, no
     cuts[-1] = n
     for k in range(1, len(cuts)):
         cuts[k] = max(cuts[k], cuts[k - 1])
+    first_unit: dict[int, int] = {}
+    for ui, (_, g) in enumerate(units):
+        first_unit.setdefault(g, ui)
+    seg_groups: list[list[str]] = [[] for _ in refs]
+    k = 0
+    for g, txt in enumerate(groups):
+        u = first_unit[g]
+        while k < len(refs) - 1 and u >= cuts[k + 1]:
+            k += 1
+        seg_groups[k].append(txt)
     sep = "" if lang == "zh" else " "
-    return [sep.join(u[1] for u in units[cuts[k]:cuts[k + 1]]) for k in range(len(refs))]
+    return [sep.join(x) for x in seg_groups]
 
 
 # ---------------------------------------------------------------- 統計 ----
 
-def pctl(xs: list[float], q: float) -> float | None:
-    return round(float(np.percentile(xs, q)), 3) if xs else None
+def pctl(xs: list[float], q: float = 90, nd: int | None = None) -> float | None:
+    """nearest-rank 百分位（與 colab_bench.pctl 同定義）；nd 為四捨五入位數，None 表示不捨入。"""
+    if not xs:
+        return None
+    s = sorted(xs)
+    v = float(s[min(len(s) - 1, max(0, int(np.ceil(q / 100 * len(s))) - 1))])
+    return v if nd is None else round(v, nd)
 
 
 def dist(xs: list[float]) -> dict:
-    return {"p50": pctl(xs, 50), "p90": pctl(xs, 90), "max": round(max(xs), 3) if xs else None}
+    return {"p50": pctl(xs, 50, 3), "p90": pctl(xs, 90, 3), "max": round(max(xs), 3) if xs else None}
 
 
-def latency_stats(asr_s: list[float], mt_s: list[float], durs: list[float], forced: list[bool],
-                  limit: float = ASR_MT_LIMIT_S, mt_limit: float = MT_LIMIT_S) -> dict:
-    total = [a + m for a, m in zip(asr_s, mt_s)]
+def latency_stats(asr_s: list[float], mt_s: list, durs: list[float], forced: list[bool],
+                  limit: float = ASR_MT_LIMIT_S, mt_limit: float = MT_LIMIT_S, n_empty: int = 0,
+                  ratio_limit: float = OVER_RATIO_LIMIT) -> dict:
+    """mt_s 的元素為 None 代表該段沒有翻譯（空段或不測翻譯）：不進 MT 統計，總延遲仍計 ASR 時間。
+
+    判定一律用未四捨五入的數值：達標＝p90 總延遲 ≤ limit、超標比例 ≤ ratio_limit、MT p90 ≤ mt_limit、RTF < 1；
+    嚴格達標＝所有段總延遲 ≤ limit。
+    """
+    mts = [m for m in mt_s if m is not None]
+    total = [a + (m or 0.0) for a, m in zip(asr_s, mt_s)]
     n = len(total)
+    over = sum(t > limit for t in total) / n if n else None
+    rtf = sum(total) / sum(durs) if durs and sum(durs) else None
+    why: list[str] = []
+    if not n:
+        why.append("沒有任何切段")
+    else:
+        if pctl(total, 90) > limit:
+            why.append(f"總延遲 p90 {pctl(total, 90):.2f}s > {limit}s")
+        if over > ratio_limit:
+            why.append(f"超 {limit}s 比例 {over:.0%} > {ratio_limit:.0%}")
+        if mts and pctl(mts, 90) > mt_limit:
+            why.append(f"翻譯 p90 {pctl(mts, 90):.2f}s > {mt_limit}s")
+        if rtf is not None and rtf >= 1:
+            why.append(f"RTF {rtf:.2f} ≥ 1（跟不上即時）")
     return {
-        "n_segments": n,
+        "n_segments": n, "n_empty_segments": n_empty, "n_mt_segments": len(mts),
         "seg_len_s": dist(durs),
         "forced_ratio": round(sum(forced) / n, 3) if n else None,
-        "asr_s": dist(asr_s), "mt_s": dist(mt_s), "total_s": dist(total),
-        "over_limit_ratio": round(sum(t > limit for t in total) / n, 3) if n else None,
-        "mt_over_limit_ratio": round(sum(m > mt_limit for m in mt_s) / n, 3) if n else None,
-        "rtf": round(sum(total) / sum(durs), 3) if durs and sum(durs) else None,
+        "asr_s": dist(asr_s), "mt_s": dist(mts), "total_s": dist(total),
+        "over_limit_ratio": round(over, 3) if n else None,
+        "mt_over_limit_ratio": round(sum(m > mt_limit for m in mts) / len(mts), 3) if mts else None,
+        "rtf": round(rtf, 3) if rtf is not None else None,
         "limit_s": limit,
+        "pass": not why, "strict_pass": bool(n) and max(total) <= limit, "fail_reasons": why,
     }
 
 
@@ -268,10 +313,15 @@ def run_longseg(streams: list[Stream], asr_fn, mt_fn, lang: str, tgt: str, max_s
         import colab_bench as cb
 
         def doc_error(lang, refs, hyps):
+            if lang == "zh":  # 兩側同一套：先轉繁體（台灣詞彙），避免只套在參考端造成假錯
+                from livesub.core import textproc
+
+                refs = [textproc.to_traditional(x, True) for x in refs]
+                hyps = [textproc.to_traditional(x, True) for x in hyps]
             return cb.asr_corpus(lang, refs, hyps)
 
     sep = "" if lang == "zh" else " "
-    asr_s, mt_s, durs, forced = [], [], [], []
+    asr_s, mt_s, durs, forced, n_empty = [], [], [], [], 0
     ref_docs, hyp_docs, per_stream, pairs = [], [], [], []
     for si, st in enumerate(streams):
         segs = segment_stream(st.audio, max_segment_s, vad, replace(cfg) if cfg else None)
@@ -282,12 +332,14 @@ def run_longseg(streams: list[Stream], asr_fn, mt_fn, lang: str, tgt: str, max_s
             durs.append(sg.duration)
             forced.append(sg.forced)
             texts.append(t)
-            if mt_fn is not None:
-                o, m = mt_fn(t) if t.strip() else ("", 0.0)
+            if not t.strip():
+                n_empty += 1
+            if mt_fn is not None and t.strip():
+                o, m = mt_fn(t)
                 mt_s.append(float(m))
                 trs.append(o)
             else:
-                mt_s.append(0.0)
+                mt_s.append(None)
         hyp_doc = sep.join(x for x in texts if x)
         ref_doc = sep.join(r.text for r in st.refs)
         hyp_docs.append(hyp_doc)
@@ -302,11 +354,11 @@ def run_longseg(streams: list[Stream], asr_fn, mt_fn, lang: str, tgt: str, max_s
         per_stream.append(rec)
     return {
         "lang": lang, "tgt": tgt, "max_segment_s": max_segment_s,
-        "stats": latency_stats(asr_s, mt_s, durs, forced),
+        "stats": latency_stats(asr_s, mt_s, durs, forced, n_empty=n_empty),
         "doc_error": round(float(doc_error(lang, ref_docs, hyp_docs)), 4) if ref_docs else None,
         "doc_error_metric": "CER" if lang == "zh" else "WER",
         "per_stream": per_stream, "mt_pairs": pairs,
-        "_raw": {"asr_s": asr_s, "mt_s": mt_s, "durs": durs, "forced": forced},
+        "_raw": {"asr_s": asr_s, "mt_s": mt_s, "durs": durs, "forced": forced, "n_empty": n_empty},
     }
 
 
