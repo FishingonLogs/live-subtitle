@@ -82,6 +82,25 @@ REGISTRY: dict[str, ModelSpec] = {m.key: m for m in [
               "CC-BY-4.0", "quickmt（Mark Franey，加拿大）", "自行訓練", "quickmt", 410, _QUICKMT, "需標示出處"),
 ]}
 
+# 第二輪測試候選（2026-12-09 使用者核准，只給 bench/ 用，App 不載入）。審查紀錄見 docs/MODELS.md。
+BENCH_CANDIDATES: dict[str, ModelSpec] = {m.key: m for m in [
+    ModelSpec("cohere-transcribe", "CohereLabs/cohere-transcribe-03-2026", "938b61f33a7b00ff2d9b486a46a0f39a7d4e9f14",
+              "bench-asr-hf", "Apache-2.0", "Cohere（加拿大）", "自行訓練", "Cohere", 4100,
+              ("config.json", "model.safetensors", "preprocessor_config.json"), "HF 需登入並同意條款"),
+    ModelSpec("voxtral-realtime", "mistralai/Voxtral-Mini-4B-Realtime-2602", "2769294da9567371363522aac9bbcfdd19447add",
+              "bench-asr-hf", "Apache-2.0", "Mistral AI（法國）", "自行訓練", "Mistral AI", 8900,
+              ("config.json", "model.safetensors", "tekken.json"), "需 16 GB 以上 GPU"),
+    ModelSpec("nemotron-asr-stream", "nvidia/nemotron-3.5-asr-streaming-0.6b", "ea30d66debe3740a08b573244286791d423d6b3e",
+              "bench-asr-hf", "OpenMDW-1.1", "NVIDIA（美國）", "自行訓練", "NVIDIA", 2400,
+              ("config.json", "model.safetensors"), "散布時附授權全文與 NVIDIA 版權聲明"),
+    ModelSpec("punct-xlmr", "1-800-BAD-CODE/xlm-roberta_punctuation_fullstop_truecase",
+              "d1769a597ce8dfaa070d436bc67d4ee761f58884", "bench-punct-onnx", "Apache-2.0", "1-800-BAD-CODE（個人）",
+              "FacebookAI/xlm-roberta-base", "1-800-BAD-CODE", 1100, ("config.yaml", "model.onnx", "sp.model")),
+    ModelSpec("madlad400-3b-mt", "google/madlad400-3b-mt", "fa184c675da0b5c9e1c8694fccd4e12e2d422094",
+              "bench-mt-hf", "Apache-2.0", "Google（美國）", "T5", "Google（自行轉 CT2）", 11800,
+              ("config.json", "model.safetensors", "spiece.model", "tokenizer.json"), "下載後自行轉 CT2 int8"),
+]}
+
 # 選用的 Ollama LLM 翻譯：只接受「權重層 sha256」在下表中的模型。
 # 名稱可以被本機 `ollama cp` 任意改，權重 digest 才是內容本身；digest 取自 registry.ollama.ai 的
 # manifest（application/vnd.ollama.image.model 層），2026-10-30 抓取。
@@ -95,6 +114,10 @@ OLLAMA_WEIGHT_DIGESTS = {
     "dde5aa3fc5ffc17176b5e8bdc82f587b24b2678c6c66101bf7da77af9f7ccdff": "llama3.2:3b",
     "667b0c1932bc6ffc593ed1d03f895bf2dc8dc6df21db3042284a6f4416b06a29": "llama3.1:8b",
     "8e17af7e8a471e086f2c78ca99098016eb331049ec266de4df87b5db9bce6989": "ycchen/breeze-7b-instruct-v1_0",
+    # 2026-12-09 抓取（第二輪候選）
+    "bdbf939b402e2f88fbe3e918beb777813009335756b4c17be7fe008dfe4815d4": "translategemma:4b",
+    "6dd7ac24fe13a238898e16e253ebc7a72fa27fb83f2658c2f6c241df3af5937d": "gemma4:e2b",
+    "370c2879f17648d337b0ab4e208fdce348e24d1060064e93d7645daafd56d39c": "gemma4:e4b",
 }
 OLLAMA_ALLOWLIST = tuple(sorted({v.split(":")[0] for v in OLLAMA_WEIGHT_DIGESTS.values()}))
 
@@ -121,7 +144,7 @@ def ollama_weights_allowed(modelfile: str) -> str | None:
 def check_policy() -> list[str]:
     """回傳違規項目（空清單＝合規）。"""
     bad = []
-    for m in REGISTRY.values():
+    for m in [*REGISTRY.values(), *BENCH_CANDIDATES.values()]:
         if any(is_forbidden(x) for x in (m.key, m.repo, m.origin, m.base, m.converter)):
             bad.append(f"{m.key}: 來源在禁用名單")
         if not re.fullmatch(r"[0-9a-f]{40}", m.revision):

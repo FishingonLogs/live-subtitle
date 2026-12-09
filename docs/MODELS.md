@@ -12,7 +12,7 @@
 
 `src/livesub/models.py` 的 `REGISTRY` 是唯一的允許清單（allowlist）。每個模型都固定在 40 碼的 commit hash，並列出必要檔案；下載後會逐一驗證。`FORBIDDEN_SOURCES` 名單只是第二道防線，由測試 `tests/test_models_policy.py` 強制檢查。
 
-最後審查日期：2026-10-30。
+最後審查日期：2026-12-09。
 
 ## 允許清單
 
@@ -49,6 +49,22 @@ Ollama 的模型名稱可以在本機被 `ollama cp` 任意改掉，所以程式
 | phi4-mini | Microsoft |
 | llama3.2:3b、llama3.1:8b | Meta |
 | ycchen/breeze-7b-instruct-v1_0 | MediaTek Breeze-7B，基於 Mistral-7B |
+
+## 第二輪測試候選（2026-12-09 使用者核准）
+
+列在 `models.BENCH_CANDIDATES`，同樣固定 revision、由 `check_policy()` 檢查；只給 `bench/` 用，App 不載入。測試合格後才另行決定是否進 `REGISTRY`。來源調查見 bench 分支的 `bench-out-r2/models-survey.md`。
+
+| key | Hugging Face repo（revision） | 原始開發者 | 基底模型 | 授權 | 備註 |
+|---|---|---|---|---|---|
+| cohere-transcribe | `CohereLabs/cohere-transcribe-03-2026`（`938b61f`） | Cohere（加拿大；投資人 Nvidia、Oracle、Salesforce、Cisco、AMD 等，未見中國資本） | 自行訓練 | Apache-2.0 | HF 需登入同意條款；自帶標點 |
+| voxtral-realtime | `mistralai/Voxtral-Mini-4B-Realtime-2602`（`2769294`） | Mistral AI（法國） | 自行訓練 | Apache-2.0 | 原生串流；需 16 GB 以上 GPU |
+| nemotron-asr-stream | `nvidia/nemotron-3.5-asr-streaming-0.6b`（`ea30d66`） | NVIDIA（美國） | 自行訓練 | OpenMDW-1.1 | 可商用、無使用領域限制；散布時附授權全文與版權聲明；對使用者提起專利／著作權訴訟者授權終止 |
+| punct-xlmr | `1-800-BAD-CODE/xlm-roberta_punctuation_fullstop_truecase`（`d1769a5`） | 1-800-BAD-CODE（個人） | xlm-roberta（Meta） | Apache-2.0 | 標點還原，ONNX |
+| madlad400-3b-mt | `google/madlad400-3b-mt`（`fa184c6`） | Google（美國） | T5 | Apache-2.0 | 自行以 ct2-transformers-converter 轉 int8，不用第三方轉檔 |
+
+Ollama 新增（權重層 sha256 已加入 `OLLAMA_WEIGHT_DIGESTS`，2026-12-09 抓取）：`translategemma:4b`（Google，Gemma 授權，與 gemma3 相同）、`gemma4:e2b`、`gemma4:e4b`（Google，Apache-2.0）。
+
+**本輪調查後排除**：k2-fsa／sherpa-onnx／icefall 預訓練模型（主要開發者任職小米、部分貢獻者由小米資助，且內建 Paraformer、SenseVoice 等）；LFM（Liquid AI，營收門檻終止商用權）；Moonshine 非英文舊版（非商用授權）；Vosk（開發者與中文模型來源未查到）。
 
 ## 已評估並排除
 

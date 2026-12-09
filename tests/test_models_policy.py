@@ -40,7 +40,7 @@ def test_unpinned_revision_is_caught(monkeypatch):
 
 
 @pytest.mark.parametrize("name,ok", [
-    ("gemma3:4b", True), ("gemma3", True), ("phi4-mini", True), ("ycchen/breeze-7b-instruct-v1_0", True),
+    ("gemma3:4b", True), ("gemma3", True), ("gemma4:e4b", True), ("translategemma:4b", True), ("phi4-mini", True), ("ycchen/breeze-7b-instruct-v1_0", True),
     ("qwen3:8b", False), ("deepseek-r1:7b", False), ("llava:7b", False), ("gemma3-evil-qwen", False),
 ])
 def test_ollama_allowlist(name, ok):
@@ -93,3 +93,10 @@ def test_verify_detects_same_size_corruption():
     (d / "model.bin").write_bytes(b"abd")  # 大小相同、內容損毀
     assert models.is_downloaded("whisper-base")  # 快速檢查抓不到
     assert models.verify("whisper-base") == ["model.bin"]  # 完整檢查抓得到
+
+
+def test_bench_candidates_checked(monkeypatch):
+    bad = models.ModelSpec("y", "Qwen/Qwen3-ASR", "b" * 40, "bench-asr-hf", "Apache", "Alibaba", "Qwen", "x", 1,
+                           ("model.safetensors",))
+    monkeypatch.setitem(models.BENCH_CANDIDATES, "y", bad)
+    assert any(x.startswith("y:") for x in models.check_policy())
