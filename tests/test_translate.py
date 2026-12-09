@@ -69,6 +69,36 @@ def test_ollama_with_verified_weights_translates():
         srv.shutdown()
 
 
+def test_ollama_request_disables_thinking():
+    srv, url, calls = _server(f"FROM /blobs/sha256-{GEMMA4B}")
+    try:
+        tr.OllamaTranslator("gemma3:4b", url).translate("Hello", "en", "zh")
+        chat = [b for p, b in calls if p == "/api/chat"][0]
+        assert chat["think"] is False
+        assert "think" not in chat["options"]
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.parametrize("reply", ["", "  \n "])
+def test_ollama_empty_reply_raises(reply):
+    srv, url, _ = _server(f"FROM /blobs/sha256-{GEMMA4B}", reply=reply)
+    try:
+        with pytest.raises(ValueError, match="空字串"):
+            tr.OllamaTranslator("gemma3:4b", url).translate("Hello", "en", "zh")
+    finally:
+        srv.shutdown()
+
+
+def test_fallback_uses_backup_when_ollama_returns_empty():
+    srv, url, _ = _server(f"FROM /blobs/sha256-{GEMMA4B}", reply="")
+    try:
+        f = tr.FallbackTranslator(tr.OllamaTranslator("gemma3:4b", url), _Fixed("b", out="ok"))
+        assert f.translate("Hello", "en", "zh") == "ok"
+    finally:
+        srv.shutdown()
+
+
 def test_renamed_model_with_unknown_weights_rejected():
     srv, url, _ = _server("FROM /root/.ollama/models/blobs/sha256-" + "ab" * 32)
     try:

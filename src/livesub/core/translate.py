@@ -122,11 +122,14 @@ class OllamaTranslator:
 
     def translate(self, text, src, tgt, context=None) -> str:
         data = _post_json(self.url + "/api/chat", {
-            "model": self.model, "stream": False, "messages": self._prompt(text, src, tgt, context),
+            "model": self.model, "stream": False, "think": False,
+            "messages": self._prompt(text, src, tgt, context),
             "options": {"temperature": 0.1, "num_predict": 256},
         }, self.timeout)
         out = data.get("message", {}).get("content", "").strip().splitlines()
         out = out[0].strip() if out else ""
+        if not out:
+            raise ValueError("Ollama 回傳空字串")
         if tgt == "zh":
             out = textproc.fix_spacing(textproc.to_traditional(out, self.taiwan_phrases))
         return out

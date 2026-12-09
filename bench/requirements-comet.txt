@@ -1,0 +1,3 @@
+# COMET 評分（主環境，疊加在 requirements-bench.txt 之上）
+# unbabel-comet 2.2.x 要求 transformers<5、huggingface-hub<1、numpy<2，與 asr2 的 transformers>=5.13 衝突，所以兩者不能裝同一個環境
+unbabel-comet>=2.2.2

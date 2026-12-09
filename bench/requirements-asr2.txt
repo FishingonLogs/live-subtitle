@@ -1,0 +1,11 @@
+# asr2 環境（獨立 venv，疊加在 requirements-bench.txt 之上；不可與 requirements-comet.txt 同環境）
+# cohere/voxtral/nemotron 皆用 transformers 原生類別；nemotron 需 >=5.13，voxtral >=5.2，cohere >=5.4
+transformers>=5.13
+torch
+accelerate
+soundfile
+librosa
+protobuf
+mistral-common[audio]
+# madlad-convert 需要：ct2-transformers-converter（隨 ctranslate2>=4.9.1）、torch、transformers、sentencepiece、accelerate（--low_cpu_mem_usage）、psutil（確認可用 RAM）
+psutil
