@@ -1425,8 +1425,9 @@ class Bench:
         tmp = dest.with_name(dest.name + ".partial")
         shutil.rmtree(tmp, ignore_errors=True)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        exe = shutil.which("ct2-transformers-converter")
-        cmd = [exe] if exe else [sys.executable, "-m", "ctranslate2.converters.transformers"]
+        # 用目前 Python 環境（asr2 venv）裡的 converter；PATH 上的可能屬於系統 Python，相依版本不同
+        exe = Path(sys.executable).with_name("ct2-transformers-converter")
+        cmd = [str(exe)] if exe.exists() else [sys.executable, "-m", "ctranslate2.converters.transformers"]
         log(f"轉 CT2（{quant}）：{src_dir.name} → {dest.name}（需數分鐘、約 12 GB 磁碟與 14 GB 以上可用 RAM）")
         subprocess.run([*cmd, "--model", str(src_dir), "--output_dir", str(tmp), "--quantization", quant,
                         "--low_cpu_mem_usage", "--copy_files", "spiece.model"], check=True)
