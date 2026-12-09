@@ -146,9 +146,9 @@ def test_latency_stats():
     assert st["n_segments"] == 4
     assert st["forced_ratio"] == 0.25
     assert st["over_limit_ratio"] == 0.5  # 1.6, 1.6
-    assert st["mt_over_limit_ratio"] == 0.25
+    assert st["mt_over_limit_ratio"] == 0.25  # 4 個 MT 數值（0.0 也算）
     assert st["asr_s"]["max"] == 1.4
-    assert st["total_s"]["p50"] == pytest.approx(np.median([0.6, 1.6, 1.6, 0.2]), abs=1e-3)
+    assert st["total_s"]["p50"] == 0.6  # nearest-rank：排序 [0.2,0.6,1.6,1.6] 的第 2 個
     assert st["rtf"] == pytest.approx(sum(a + m for a, m in zip(asr, mt)) / 24, abs=1e-3)
     assert L.latency_stats([], [], [], [])["n_segments"] == 0
 
@@ -189,3 +189,95 @@ def test_run_longseg_with_fakes():
     assert r["doc_error"] == 0.25
     assert len(r["mt_pairs"]) == len(streams[0].refs)
     assert all(len(p) == 3 for p in r["mt_pairs"])
+
+
+def test_pctl_nearest_rank_matches_colab():
+    xs = [5, 1, 4, 2, 3, 9, 7, 8, 6, 10]
+    assert L.pctl(xs, 50) == 5 and L.pctl(xs, 90) == 9 and L.pctl(xs, 100) == 10 and L.pctl([], 90) is None
+    assert L.pctl([0.12345], 90, 3) == 0.123 and L.pctl([0.12345], 90) == 0.12345
+    import colab_bench as cb
+
+    ys = [0.1234, 0.9, 0.31, 0.77, 0.5, 0.2, 0.66]
+    for q in (50, 90, 99):
+        assert L.pctl(ys, q, 3) == cb.pctl(ys, q)
+
+
+def test_latency_stats_empty_segments_excluded_from_mt():
+    st = L.latency_stats([1.0, 0.2, 1.0], [0.4, None, 0.4], [6, 6, 6], [False] * 3, n_empty=1)
+    assert st["n_segments"] == 3 and st["n_empty_segments"] == 1 and st["n_mt_segments"] == 2
+    assert st["mt_s"]["p50"] == 0.4 and st["mt_s"]["max"] == 0.4
+    assert st["total_s"]["max"] == 1.4 and st["mt_over_limit_ratio"] == 0
+    st2 = L.latency_stats([0.5], [None], [6], [False])
+    assert st2["mt_s"]["p90"] is None and st2["pass"]
+
+
+def test_verdict_levels_use_unrounded_values():
+    # 10% 超標：p90 剛好未超、但不嚴格達標
+    asr = [1.0] * 9 + [1.6]
+    st = L.latency_stats(asr, [0.1] * 10, [7] * 10, [False] * 10)
+    assert st["pass"] and not st["strict_pass"] and st["over_limit_ratio"] == 0.1
+    # 兩段超標（20%）→ 未達標
+    st = L.latency_stats([1.0] * 8 + [1.6] * 2, [0.1] * 10, [7] * 10, [False] * 10)
+    assert not st["pass"] and any("比例" in w for w in st["fail_reasons"])
+    # 1.5004 四捨五入成 1.5，但未捨入前已超標（嚴格不達標）；p90 也 > 1.5
+    st = L.latency_stats([1.5004] * 3, [0.0] * 3, [7] * 3, [False] * 3)
+    assert st["total_s"]["p90"] == 1.5 and not st["pass"] and not st["strict_pass"]
+    # MT p90 超標、RTF ≥ 1
+    st = L.latency_stats([0.5] * 5, [0.6] * 5, [1] * 5, [False] * 5)
+    assert not st["pass"] and any("翻譯" in w for w in st["fail_reasons"]) and any("RTF" in w for w in st["fail_reasons"])
+    assert st["strict_pass"] is True
+    assert not L.latency_stats([], [], [], [])["pass"]
+
+
+def test_run_longseg_empty_asr_not_counted_as_mt():
+    items = [item(5, i) for i in range(30)]
+    streams = L.build_streams(items, "en", target_s=30, n_streams=1, seed=2)
+    n = {"c": 0}
+
+    def asr(a):
+        n["c"] += 1
+        return ("" if n["c"] == 1 else "english"), 0.3
+
+    r = L.run_longseg(streams, asr, lambda t: ("中文", 0.1), "en", "zh", 6.0, vad=EnergyVAD(),
+                      doc_error=lambda *a: 0.0, norm_ref=nzs, norm_hyp=nzs)
+    assert r["stats"]["n_empty_segments"] == 1
+    assert r["stats"]["n_mt_segments"] == r["stats"]["n_segments"] - 1
+    assert r["stats"]["mt_s"]["p50"] == 0.1
+
+
+def test_build_streams_zh_target_uses_traditional_ref():
+    it = item(10, 0)
+    it["zh_trad"] = "軟體"
+    it["raw"]["zh"] = "软件"
+    its = [it] * 8
+    st = L.build_streams(its, "en", target_s=60, n_streams=1)[0]
+    assert st.refs[0].ref_tr == "軟體"
+    st = L.build_streams(its, "zh", target_s=60, n_streams=1)[0]
+    assert st.refs[0].src == "軟體" and st.refs[0].ref_tr.startswith("english")
+
+
+def test_default_doc_error_same_normalization_both_sides():
+    pytest.importorskip("jiwer")
+    items = [item(5, i) for i in range(6)]
+    for it in items:
+        it["raw"]["zh"] = "我用軟件"
+    st = L.build_streams(items, "zh", target_s=20, n_streams=1, seed=3)
+    r = L.run_longseg(st, lambda a: ("我用軟體", 0.1), None, "zh", "en", 6.0, vad=EnergyVAD())
+    assert r["doc_error"] == 0.0
+
+
+def test_align_hyphen_and_number_tokens_default_norms():
+    pytest.importorskip("opencc")
+    refs = ["I use a hands-free", "high-speed device"]
+    assert L.align_sentences(" ".join(refs), refs, "en") == refs
+    refs = ["we co-operate daily", "version 3.5 is out", "good night"]
+    assert L.align_sentences(" ".join(refs), refs, "en") == refs
+    refs = ["It was a well-known 3.5 inch drive", "the end"]
+    assert L.align_sentences(" ".join(refs), refs, "en") == refs
+
+
+def test_align_multi_key_word_goes_to_first_unit_segment():
+    refs = ["a hands free", "go home"]
+    out = L.align_sentences("a hands-free go home", refs, "en",
+                            lambda s: re.sub(r"[^\w\s]", " ", s.lower()), lambda s: re.sub(r"[^\w\s]", " ", s.lower()))
+    assert out == ["a hands-free", "go home"]
