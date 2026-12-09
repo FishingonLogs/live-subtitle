@@ -1490,8 +1490,12 @@ class Bench:
                         "轉檔需高 RAM 執行階段"))
                     return
                 try:
+                    # tokenizer_config／added_tokens／special_tokens_map 不能省：少了它們 T5Tokenizer 會自加
+                    # 100 個 <extra_id_*>，詞表變 256101，ct2 轉檔因與模型 256000 不符而失敗
                     src = hf_snapshot(spec, hf_token(), only=("config.json", "model.safetensors", "spiece.model",
-                                                              "tokenizer.json"))
+                                                              "tokenizer.json", "tokenizer_config.json",
+                                                              "added_tokens.json", "special_tokens_map.json",
+                                                              "generation_config.json"))
                 except Exception as e:
                     if is_access_error(e):
                         res.update(status="skipped", reason=f"無法下載：{type(e).__name__}")
