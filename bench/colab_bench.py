@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """live-subtitle 準確度測試（Colab GPU 用）。資料：FLEURS test（CC-BY-4.0）的 zh/en 對齊句子。
 
-五段：asr（各等級辨識 CER/WER）、asr2（第二輪候選辨識模型）、punct（Breeze 輸出補標點）、
-mt（純文字翻譯 BLEU/chrF/COMET）、e2e（辨識輸出再翻譯）。
+六段：asr（各等級辨識 CER/WER）、asr2（第二輪候選辨識模型）、punct（Breeze 輸出補標點）、
+mt（純文字翻譯 BLEU/chrF/COMET）、e2e（辨識輸出再翻譯）、
+longseg（句子接成約 60 秒串流，經 VAD＋Segmenter 切段後辨識＋翻譯，量文件層級錯誤率與每段延遲）。
 只使用 livesub.models.REGISTRY／BENCH_CANDIDATES 與 Ollama 允許清單內的模型，外加評分用的 Unbabel/wmt22-comet-da。
 """
 
@@ -756,12 +757,14 @@ class Bench:
         self.use_comet = not a.no_comet
         self.unload = None  # LLM 翻完、評分前先卸載，避免 Ollama 與 COMET 同時佔記憶體
         self.cuda = False
-        self.results: dict = {"env": {}, "asr": {}, "punct": {}, "mt": {}, "e2e": {}}
+        self.results: dict = {"env": {}, "asr": {}, "punct": {}, "mt": {}, "e2e": {}, "longseg": {}}
+        self.ls_pairs: dict[tuple[str, str], list] = {}
         self.asr_out: dict[str, dict[tuple[str, str], dict]] = {}
         self.items: list[dict] = []
         if a.resume and self.rpath.exists():
             self.results = json.loads(self.rpath.read_text("utf-8"))
             self.results.setdefault("punct", {})
+            self.results.setdefault("longseg", {})
             env = self.results.get("env", {})
             if env.get("n") not in (None, a.n) or env.get("seed") not in (None, SEED):
                 sys.exit(f"--resume 的 n/seed 與既有結果不同（{env.get('n')}/{env.get('seed')}）")
@@ -770,6 +773,9 @@ class Bench:
                     r = json.loads(line)
                     if r["stage"] in ("asr", "punct"):
                         self.asr_out.setdefault(r["system"], {})[(r["dir"], r["id"])] = r
+                    elif r["stage"] == "longseg_pair":
+                        pl = self.ls_pairs.setdefault((r["system"], r["dir"]), [])
+                        pl.append((r["src"], r["hyp"], r["ref"]))
         else:
             self.spath.write_text("", "utf-8")
 
@@ -824,7 +830,7 @@ class Bench:
                                              "torch", "transformers", "onnxruntime", "sentencepiece",
                                              "mistral-common")},
             "ollama": ollama_v, "tiers": self.a.tiers, "llms": self.a.llms, "stages": sorted(self.stages),
-            "asr2": self.a.asr2, "punct_tier": self.a.punct_tier, "mt_extra": self.a.mt_extra,
+            "longseg_streams": self.a.longseg_streams, "asr2": self.a.asr2, "punct_tier": self.a.punct_tier, "mt_extra": self.a.mt_extra,
             "comet": COMET_MODEL if self.use_comet else None,
             "deviations": ["OpenVINO 等級在 Colab 無 Intel GPU，改用 device=CPU", "FLEURS 為整句錄音（約 5-15 秒），"
                            "比實際 pipeline 的 6-8 秒切段長", "辨識語言用 auto，zh 句帶 ZH_PROMPT、en 句不帶（模擬 partial 已判對語言）"],
@@ -1351,6 +1357,208 @@ class Bench:
             free_memory()
             self.save()
 
+    # ---- L 長音訊切段 ----
+    def ls_engine_tier(self, tier: str):
+        """回傳 (fn(audio, lang)->(text, sec), closer, meta, max_segment_s) 或 (None, 原因)。清理方式同 asr_tier。"""
+        from livesub import models
+        from livesub.core import textproc
+        from livesub.core.asr import ZH_PROMPT, build_asr
+        from livesub.profiles import get
+
+        p = get(tier)
+        if p.asr_backend == "openvino":
+            device, note = "CPU", "Colab 無 Intel GPU，OpenVINO 改用 CPU（原定 " + p.asr_device + "）"
+        elif p.asr_device == "cuda":
+            if not self.cuda:
+                return None, "沒有 CUDA"
+            device, note = "cuda", None
+        else:
+            device, note = "cpu", None
+        models.download(p.asr_model, progress=log)
+        eng = build_asr(dataclasses.replace(p, asr_device=device, cpu_threads=2))
+
+        def fn(audio, lang):
+            r = eng.transcribe(audio, language=None, prompt=ZH_PROMPT if lang == "zh" else None, final=True)
+            low_conf = ((r.no_speech_prob is not None and r.no_speech_prob > 0.5)
+                        or (r.avg_logprob is not None and r.avg_logprob < -0.8))
+            return textproc.clean(r.text, confident=not low_conf, taiwan_phrases=True), r.seconds
+
+        meta = {"model": p.asr_model, "device": device, "deviation": note}
+        return (fn, lambda: None, meta, p.max_segment_s), None
+
+    def ls_engine_asr2(self, key: str):
+        from livesub import models
+        from livesub.core import textproc
+
+        if models.check_policy():
+            return None, "模型 registry 不合規"
+        if not self.cuda:
+            return None, "沒有 CUDA"
+        spec = models.BENCH_CANDIDATES[key]
+        token = hf_token()
+        if key == "cohere-transcribe" and not token:
+            return None, "沒有 HF_TOKEN"
+        try:
+            path = hf_snapshot(spec, token)
+            raw_fn = build_asr2_engine(key, path)
+        except ImportError as e:
+            return None, f"依賴未安裝：{e}"
+        except Exception as e:
+            if is_access_error(e):
+                return None, f"無法下載：{type(e).__name__}"
+            raise
+
+        def fn(audio, lang):
+            raw, sec = raw_fn(audio, lang)
+            return textproc.clean(raw, confident=True, taiwan_phrases=True), sec
+
+        from livesub.profiles import get
+
+        meta = {"model": f"{spec.repo}@{spec.revision[:8]}", "device": "cuda",
+                "deviation": f"段長上限沿用 {self.a.punct_tier} 等級"}
+        return (fn, lambda: None, meta, get(self.a.punct_tier).max_segment_s), None
+
+    def ls_build_streams(self) -> dict:
+        import longseg
+
+        n = self.a.longseg_streams
+        need = n * 9 + 4
+        items = self.items
+        if len(items) < need:
+            items = load_dataset(need, Path(self.a.cache).expanduser() / "fleurs-audio")
+        streams = {}
+        for lang in ("zh", "en"):
+            streams[lang] = longseg.build_streams(items, lang, 60.0, seed=SEED, n_streams=n)
+            if len(streams[lang]) < n:
+                log(f"警告：{lang} 只湊出 {len(streams[lang])} 串（要求 {n}）")
+        return streams
+
+    def ls_run(self, key: str, src: str, streams: dict, asr_fn, tr, max_seg: float, meta: dict, vad=None,
+               punct=None, langs=("zh", "en"), cache: dict | None = None) -> None:
+        """asr_fn(audio, lang)->(text, sec)；tr 有 translate(text, src, tgt, None)。punct 只作用在 zh→en 的翻譯前。
+        只做計時與 chrF；COMET 在所有系統跑完、引擎釋放後由 ls_comet 補。"""
+        import longseg
+
+        cache = {} if cache is None else cache
+        m = {"status": "done", "asr": src, "translator": getattr(tr, "name", "quickmt"), "max_segment_s": max_seg,
+             "punct": punct is not None, "speed_note": SPEED_NOTE, **{k: v for k, v in meta.items() if v is not None}}
+        recs = []
+        for lang in langs:
+            tgt = "en" if lang == "zh" else "zh"
+
+            def asr(audio, lang=lang):
+                k = (lang, hashlib.md5(audio.tobytes()).hexdigest())
+                if k not in cache:
+                    cache[k] = asr_fn(audio, lang)
+                return cache[k]
+
+            def mt(text, lang=lang, tgt=tgt):
+                t = time.perf_counter()
+                if punct is not None and lang == "zh":
+                    text = punct(text)[0]
+                out = tr.translate(text, lang, tgt, None)
+                return out, time.perf_counter() - t
+
+            r = longseg.run_longseg(streams[lang], asr, mt, lang, tgt, max_seg, vad=vad)
+            d = f"{lang}-{tgt}"
+            refs = [s["ref_text"] for s in r["per_stream"]]
+            hyps = [s["asr_text"] for s in r["per_stream"]]
+            m[d] = {"stats": r["stats"], "doc_error": r["doc_error"], "doc_error_metric": r["doc_error_metric"],
+                    "doc_error_numnorm": round(asr_corpus(lang, refs, hyps, True), 4)}
+            pairs = r["mt_pairs"]
+            self.ls_pairs[(key, d)] = pairs
+            if pairs:
+                s, h, rf = (list(x) for x in zip(*pairs))
+                res, _ = score_mt(s, h, rf, tgt, False, False)
+                m[d].update({"chrf": res["chrf"], "chrf_numnorm": res["chrf_numnorm"], "comet": None, "n_pairs": len(pairs)})
+            for st in r["per_stream"]:
+                recs.append({"stage": "longseg", "system": key, "dir": d, "id": st["stream"], "src": st["asr_text"],
+                             "ref": st["ref_text"], "hyp": st.get("mt_text", ""), "n_segments": st["n_segments"],
+                             "duration_s": st["duration_s"]})
+            recs += [{"stage": "longseg_pair", "system": key, "dir": d, "id": i, "src": a, "hyp": b, "ref": c}
+                     for i, (a, b, c) in enumerate(pairs)]
+        self.add_samples(recs)
+        self.results["longseg"][key] = m
+
+    def ls_comet(self) -> None:
+        if not self.use_comet:
+            return
+        for key, v in self.results["longseg"].items():
+            for d in ("zh-en", "en-zh"):
+                if v.get("status") != "done" or d not in v or v[d].get("comet", 1) is not None:
+                    continue
+                pairs = self.ls_pairs.get((key, d))
+                if not pairs:
+                    continue
+                s, h, rf = (list(x) for x in zip(*pairs))
+                res, _ = score_mt(s, h, rf, d.split("-")[1], True, self.cuda)
+                v[d]["comet"] = res["comet"]
+            self.save()
+        release_comet()
+
+    def longseg_stage(self) -> None:
+        from livesub import models
+
+        systems = [(t, "tier") for t in self.a.tiers]
+        systems += [(k, "asr2") for k in self.a.asr2
+                    if k in self.asr_out or self.done("asr", k)]
+        pk = f"{self.a.punct_tier}+punct-xlmr+quickmt"
+        todo = []
+        for src, kind in systems:
+            key = f"{src}+quickmt"
+            want_punct = src == self.a.punct_tier and kind == "tier" and not self.done("longseg", pk)
+            if not self.done("longseg", key) or want_punct:
+                todo.append((src, kind, key, want_punct))
+        if todo:
+            streams = self.ls_build_streams()
+            if not streams["zh"] and not streams["en"]:
+                sys.exit("longseg 湊不出任何串流")
+            for k in ("mt-zh-en", "mt-en-zh"):
+                models.download(k, progress=log)
+            from livesub.core.vad import SileroVAD
+
+            vad = SileroVAD()
+            tr = self.quickmt()
+            tr.translate("Hello.", "en", "zh", None)
+            punct, punct_closer = None, None
+            if any(t[3] for t in todo):
+                punct, punct_closer, why = self.make_xlmr(models)
+                if punct is None:
+                    log(f"[longseg] 略過標點版：{why}")
+                    self.results["longseg"][pk] = {"status": "skipped", "reason": why}
+                    self.save()
+            try:
+                for src, kind, key, want_punct in todo:
+                    log(f"[longseg] {key}")
+                    closer = None
+                    try:
+                        eng, why = self.ls_engine_tier(src) if kind == "tier" else self.ls_engine_asr2(src)
+                        if eng is None:
+                            self.results["longseg"][key] = {"status": "skipped", "reason": why}
+                            continue
+                        fn, closer, meta, max_seg = eng
+                        fn(streams["en"][0].audio[:16000 * 3] if streams["en"] else streams["zh"][0].audio[:16000 * 3],
+                           "en")
+                        cache = {}
+                        if not self.done("longseg", key):
+                            self.ls_run(key, src, streams, fn, tr, max_seg, meta, vad, cache=cache)
+                        if want_punct and punct is not None and streams["zh"]:
+                            self.ls_run(pk, src, streams, fn, tr, max_seg, meta, vad, punct, ("zh",), cache)
+                    except Exception as e:
+                        log(f"  {key} 失敗：{type(e).__name__}: {e}")
+                        self.results["longseg"][key] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
+                    finally:
+                        if closer:
+                            closer()
+                        free_memory()
+                        self.save()
+            finally:
+                if punct_closer:
+                    punct_closer()
+                del tr
+                free_memory()
+        self.ls_comet()
+
     # ---- 執行 ----
     def run(self) -> None:
         cache = Path(self.a.cache).expanduser()
@@ -1369,6 +1577,8 @@ class Bench:
             self.mt_stage()
         if "e2e" in self.stages:
             self.e2e_stage()
+        if "longseg" in self.stages:
+            self.longseg_stage()
         self.save()
         text = make_summary(self.results, self.spath)
         (self.out / "summary.md").write_text(text, "utf-8")
@@ -1487,13 +1697,38 @@ def make_summary(results: dict, spath: Path) -> str:
     table("C. 端到端（辨識輸出 → 翻譯）", "e2e", "e2e", "翻譯方向依 pipeline 的語言判斷；參考同 B；COMET 的 src 用真實原文。"
           "速度欄位只計翻譯。含 asr2 系統＋quickmt、標點還原版本（nvidia-high+punct-*+quickmt）與 nvidia-high+quickmt 對照；"
           "最後一列（若有）為 B 中 COMET 最高的 LLM 搭配 nvidia-high 辨識。")
+
+    # L
+    if results.get("longseg"):
+        L += ["", "## L. 長音訊切段（FLEURS 句子接成約 60 秒串流 → SileroVAD＋Segmenter → 辨識 → quickmt；對齊到參考句後計 chrF／COMET）", "",
+              f"- 延遲為{SPEED_NOTE}；超 1.5s＝辨識＋翻譯單段超過即時字幕硬限制的比例。文件 CER/WER 為整串（zh CER、en WER）。",
+              "", "| 系統 | 段長上限 | 段長 zh p50/p90 | 段長 en p50/p90 | forced zh/en | zh CER | zh CER 數字正規化 | en WER | "
+              "en WER 數字正規化 | zh→en chrF | zh→en COMET | en→zh chrF | en→zh COMET | 每段延遲 zh p50/p90 | "
+              "每段延遲 en p50/p90 | 超 1.5s zh/en | 備註 |", "|" + "---|" * 17]
+        pp = lambda s: "-" if not s else f"{_f(s['total_s']['p50'])} / {_f(s['total_s']['p90'])}"  # noqa: E731
+        sl = lambda s: "-" if not s else f"{_f(s['seg_len_s']['p50'])} / {_f(s['seg_len_s']['p90'])}"  # noqa: E731
+        for k, v in results["longseg"].items():
+            if v.get("status") != "done":
+                L.append(f"| {k} | " + "- | " * 15 + f"{v.get('status')}：{v.get('reason', '')} |")
+                continue
+            a, b = v.get("zh-en") or {}, v.get("en-zh") or {}
+            sa, sb = a.get("stats"), b.get("stats")
+            g = lambda d, f, **kw: _f(d.get(f), **kw)  # noqa: E731
+            L.append(f"| {k} | {v['max_segment_s']} | {sl(sa)} | {sl(sb)} | "
+                     f"{_f(sa and sa['forced_ratio'], True)} / {_f(sb and sb['forced_ratio'], True)} | "
+                     f"{g(a, 'doc_error', pct=True)} | {g(a, 'doc_error_numnorm', pct=True)} | "
+                     f"{g(b, 'doc_error', pct=True)} | {g(b, 'doc_error_numnorm', pct=True)} | "
+                     f"{g(a, 'chrf', nd=1)} | {g(a, 'comet', nd=3)} | {g(b, 'chrf', nd=1)} | {g(b, 'comet', nd=3)} | "
+                     f"{pp(sa)} | {pp(sb)} | {_f(sa and sa['over_limit_ratio'], True)} / "
+                     f"{_f(sb and sb['over_limit_ratio'], True)} | {v.get('deviation') or ''} |")
     return "\n".join(L) + "\n"
 
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="live-subtitle Colab 準確度測試")
     ap.add_argument("--n", type=int, default=250, help="每語言抽樣句數")
-    ap.add_argument("--stages", default="asr,asr2,punct,mt,e2e")
+    ap.add_argument("--stages", default="asr,asr2,punct,mt,e2e,longseg")
+    ap.add_argument("--longseg-streams", type=int, default=4, help="longseg：每語言串流數（約 60 秒一串，預設 4 串 ≈ 4 分鐘）")
     ap.add_argument("--tiers", default="all", help="逗號分隔；all＝全部 7 級（asr2 不受影響）")
     ap.add_argument("--asr2", default=DEFAULT_ASR2, help="第二輪候選辨識模型（逗號分隔；空字串＝不測）")
     ap.add_argument("--punct-tier", default="nvidia-high", help="標點還原的辨識來源等級")
@@ -1510,9 +1745,9 @@ def parse_args(argv=None):
     a = ap.parse_args(argv)
     if a.smoke:
         a.n, a.tiers, a.llms, a.no_comet, a.cpu_only = 3, "cpu-low", "", True, True
-        a.asr2, a.mt_extra, a.punct_tier = "", "", "cpu-low"
+        a.asr2, a.mt_extra, a.punct_tier, a.longseg_streams = "", "", "cpu-low", 1
     a.stages = [s for s in a.stages.split(",") if s]
-    bad = set(a.stages) - {"asr", "asr2", "punct", "mt", "e2e"}
+    bad = set(a.stages) - {"asr", "asr2", "punct", "mt", "e2e", "longseg"}
     if bad:
         ap.error(f"未知的 stage：{bad}")
     os.environ.setdefault("LIVESUB_HOME", str(Path(a.cache).expanduser() / "livesub-home"))

@@ -22,7 +22,7 @@ os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
 
 ## 第二輪的 stage 與參數
 
-預設 `--stages asr,asr2,punct,mt,e2e`。
+預設 `--stages asr,asr2,punct,mt,e2e,longseg`。
 
 - `asr`：原有 7 級辨識（`--tiers`，預設全部）。
 - `asr2`：`--asr2 cohere-transcribe,voxtral-realtime,nemotron-asr-stream`（預設全部，空字串＝不測；不受 `--tiers` 影響）。只下載 `BENCH_CANDIDATES` 釘選的 revision，用 transformers 原生類別推論，不開 `trust_remote_code`。結果與 `asr` 同表（system＝模型 key），模型自帶標點保留。條件不足時記 `status: skipped` 與原因：沒有 CUDA、沒有 `HF_TOKEN` 或未同意 gated 條款（cohere）、GPU 記憶體小於 15.5 GiB（voxtral，T4 會略過）、依賴沒裝或版本過舊。
@@ -30,6 +30,7 @@ os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
 - `mt`：quickmt、`--mt-extra madlad400-3b-mt`（預設；空字串＝不測）、`--llms`。madlad 下載釘選 revision 後用 `ct2-transformers-converter` 轉 CT2（cuda 用 float16、cpu 用 int8，結果快取在 `--cache/ct2/`），以 `<2en>`／`<2zh>` 前綴翻譯，en→zh 轉台灣正體。
 - `--llms` 預設 `gemma3:4b,gemma3:12b,translategemma:4b,gemma4:e2b,gemma4:e4b,llama3.1:8b`。translategemma 使用模型卡規定的單一 user 訊息 prompt（zh 目標語言標為 `Chinese (zh-TW)`）；其餘沿用原 prompt。Ollama 一律驗證權重 digest。
 - `e2e`：各等級、各 asr2 系統、各標點還原版本都接 quickmt。
+- `longseg`：FLEURS 句子接成約 60 秒串流（`--longseg-streams` 每語言串數，預設 4），經 SileroVAD＋Segmenter 依該等級段長上限切段，逐段辨識＋quickmt；算整串 CER/WER、對齊後 chrF／COMET 與每段延遲（Colab 速度僅供參考）。`--punct-tier` 另跑「punct-xlmr 補標點後再翻譯」一組。COMET 在所有系統跑完、引擎釋放後才載入。
 
 其他參數：`--n 100`、`--no-comet`、`--cpu-only`、`--cache`、`--log <檔>`（結束時與 `--out` 一起打包）。每完成一項就寫一次 `results.json`；斷線後加 `--resume`（`n` 須相同）只補未完成的項目。不加 `--resume` 會覆寫 `--out`。
 
@@ -40,7 +41,7 @@ run 結束會把 `--out` 資料夾（與 `--log` 檔，若有）打成 `<out>.ta
 ## 輸出（`--out`）
 
 - `results.json`：環境與 asr / punct / mt / e2e 各系統指標。
-- `samples.jsonl`：每句每系統的原文、參考、輸出與句級分數（asr 為 CER/WER，mt/e2e 為 chrF，另有 COMET；asr 另有 `score_numnorm`）。stage 為 `asr`／`punct`／`mt`／`e2e`。
+- `samples.jsonl`：每句每系統的原文、參考、輸出與句級分數（asr 為 CER/WER，mt/e2e 為 chrF，另有 COMET；asr 另有 `score_numnorm`）。stage 為 `asr`／`punct`／`mt`／`e2e`／`longseg`（每串整段辨識與譯文）／`longseg_pair`（對齊後句對，供 resume 補 COMET）。
 - `summary.md`：A（辨識，含 asr2）、P（標點還原）、B（純文字翻譯）、C（端到端），各附 5 個錯例。結束時也會印在終端機，最後一行 `BENCH_DONE <out>`。
 
 ## 方法備註
