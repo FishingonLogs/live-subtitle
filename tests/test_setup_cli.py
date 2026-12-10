@@ -134,3 +134,40 @@ def test_main_shows_cpu_notice_only_for_cpu_profiles(monkeypatch, tmp_path, caps
     monkeypatch.setenv("HOME", str(tmp_path))
     setup_cli.main(["--no-shortcut"])
     assert (profiles.CPU_ONLY_NOTICE in capsys.readouterr().out) is shown
+
+
+def _hw(intel):
+    from livesub import hardware
+    gpus = [hardware.GPUInfo("nvidia", "GTX", 2048)] + ([hardware.GPUInfo("intel", "HD 630", 0)] if intel else [])
+    return hardware.HardwareInfo(os="windows", arch="x86_64", cpu_name="x", physical_cores=8, logical_cores=16,
+                                 ram_gb=16.0, gpus=gpus)
+
+
+def _run_choose(monkeypatch, hw, ov=True):
+    ensured, probed = [], []
+
+    def fake_probe(p, audio, expected):
+        probed.append(p.name)
+        ok = p.name in ("cpu-high", "intel-gpu")
+        return {"ok": ok, "error": "x", "text": "ok", "decode_5s": 0.1, "similarity": 1.0, "partial_text": "ok"}
+
+    monkeypatch.setattr(setup_cli, "cuda_ready", lambda: True)
+    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, None))
+    monkeypatch.setattr(setup_cli, "ensure_models", lambda p: ensured.append(p.name))
+    monkeypatch.setattr(setup_cli, "probe", fake_probe)
+    monkeypatch.setattr(profiles, "probe_openvino_gpu", lambda: ov)
+    p, _ = setup_cli.choose(hw, "nvidia-low", False)
+    return p.name, ensured, probed
+
+
+def test_nvidia_low_falls_back_to_intel_gpu_when_available(monkeypatch):
+    assert profiles.PROFILES["nvidia-low"].fallback == "intel-gpu"
+    name, ensured, _ = _run_choose(monkeypatch, _hw(intel=True))
+    assert name == "intel-gpu" and ensured == ["nvidia-low", "intel-gpu"]
+
+
+@pytest.mark.parametrize("intel,ov", [(False, None), (True, False)])
+def test_nvidia_low_skips_intel_levels_without_usable_igpu(monkeypatch, capsys, intel, ov):
+    name, ensured, _ = _run_choose(monkeypatch, _hw(intel=intel), ov=ov)
+    assert name == "cpu-high" and ensured == ["nvidia-low", "cpu-high"]
+    assert "略過" in capsys.readouterr().out

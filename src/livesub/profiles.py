@@ -7,7 +7,8 @@ from dataclasses import asdict, dataclass, replace
 from .hardware import HardwareInfo
 
 
-CPU_ONLY_NOTICE = "本機沒有支援的加速硬體（NVIDIA 顯卡或 Intel 內顯），以 CPU 執行，字幕會延遲數秒；AMD 內顯目前不支援加速。"
+CPU_ONLY_NOTICE = ("目前以 CPU 執行辨識，字幕會延遲數秒。NVIDIA 顯卡或 Intel 內顯可加速：若電腦有，"
+                   "請確認驅動後重新執行安裝程式；AMD 內顯目前不支援加速。")
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,7 @@ PROFILES: dict[str, Profile] = {p.name: p for p in [
             fallback="nvidia-low", extra="cuda"),
     Profile("nvidia-low", "NVIDIA 入門（VRAM < 4GB）", "faster-whisper", "whisper-small", "cuda", "int8_float16",
             beam_final=3, partial_interval_s=0.3, mt_device="cpu", mt_compute_type="int8",
-            fallback="cpu-high", extra="cuda"),
+            fallback="intel-gpu", extra="cuda"),
     # 內顯：turbo 定稿時會佔滿 GPU，讓邊講邊出字卡到 3 秒；改成 small 定稿＋base 即時，兩者並行互不阻塞
     Profile("intel-gpu", "Intel 內顯（OpenVINO）", "openvino", "ov-whisper-small", "GPU", "",
             beam_final=1, partial_interval_s=0.2, mt_device="cpu", mt_compute_type="int8",

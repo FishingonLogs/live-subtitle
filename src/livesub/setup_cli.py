@@ -217,6 +217,7 @@ def probe_translation(p: Profile) -> dict:
 
 
 def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> tuple[Profile, list[dict]]:
+    ov = None
     if forced:
         p = profiles.with_threads(profiles.get(forced), hw)
     else:
@@ -226,8 +227,6 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
             say("偵測到 NVIDIA 顯示卡，但 CUDA 無法使用（驅動或函式庫問題），改用 CPU 等級")
             p = profiles.select_profile(replace(hw, gpus=[g for g in hw.gpus if g.vendor != "nvidia"]), ov)
     say(f"初步等級：{p.name}（{p.label}）")
-    if p.is_cpu_only:
-        say(profiles.CPU_ONLY_NOTICE)
     audio, expected = bench_audio()
     log = []
     while p is not None:
@@ -254,6 +253,13 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
             else:
                 say("  太慢，降一級")
         nxt = profiles.downgrade(p)
+        while nxt is not None and nxt.asr_backend == "openvino":
+            if hw.intel_gpu is not None and ov is None:
+                ov = profiles.probe_openvino_gpu()
+            if hw.intel_gpu is not None and ov is not False:
+                break
+            say(f"本機沒有可用的 Intel 內顯，略過 {nxt.label}")
+            nxt = profiles.downgrade(nxt)
         p = profiles.with_threads(nxt, hw) if nxt else None
     raise SystemExit("所有等級都無法使用，請查看上方錯誤訊息")
 
