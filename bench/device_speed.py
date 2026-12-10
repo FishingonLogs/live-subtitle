@@ -640,4 +640,19 @@ def main(argv=None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    code = 0
+    try:
+        main()
+    except SystemExit as e:
+        if e.code is None or isinstance(e.code, int):
+            code = e.code or 0
+        else:
+            log(e.code)
+            code = 1
+    # 12/10 TMU2：結果寫完後直譯器收尾卡住 1.5 小時（單核空轉）；列出殘留執行緒後強制結束
+    alive = [t.name for t in threading.enumerate() if t is not threading.main_thread() and not t.daemon]
+    if alive:
+        log(f"[收尾] 殘留非 daemon 執行緒：{alive}")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
