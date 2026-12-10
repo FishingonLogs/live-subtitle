@@ -224,7 +224,7 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
         ov = profiles.probe_openvino_gpu() if hw.intel_gpu else None
         p = profiles.select_profile(hw, ov)
         if p.asr_device == "cuda" and not cuda_ready():
-            say("偵測到 NVIDIA 顯示卡，但 CUDA 無法使用（驅動或函式庫問題），改用 CPU 等級")
+            say("偵測到 NVIDIA 顯示卡，但 CUDA 無法使用（驅動或函式庫問題），改用其他等級")
             p = profiles.select_profile(replace(hw, gpus=[g for g in hw.gpus if g.vendor != "nvidia"]), ov)
     say(f"初步等級：{p.name}（{p.label}）")
     audio, expected = bench_audio()
