@@ -116,3 +116,21 @@ def test_probe_fails_when_partial_hangs(engines, monkeypatch):
     finally:
         gate.set()
     assert not r["ok"] and "沒有回應" in r["error"]
+
+
+def _stub_choose(monkeypatch, name):
+    monkeypatch.setattr(setup_cli, "choose", lambda hw, forced, skip: (profiles.PROFILES[name], []))
+    monkeypatch.setattr(setup_cli, "probe_translation", lambda p: {"ok": True})
+    monkeypatch.setattr(setup_cli.models, "check_policy", lambda: [])
+
+
+@pytest.mark.parametrize("name,shown", [("cpu-high", True), ("cpu-low", True), ("nvidia-mid", False),
+                                         ("intel-gpu", False)])
+def test_main_shows_cpu_notice_only_for_cpu_profiles(monkeypatch, tmp_path, capsys, name, shown):
+    _stub_choose(monkeypatch, name)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    setup_cli.main(["--no-shortcut"])
+    assert (profiles.CPU_ONLY_NOTICE in capsys.readouterr().out) is shown

@@ -44,7 +44,7 @@
 **使用者說之後再做**：
 
 - [ ] NVIDIA 等級比照內顯，改成兩個引擎分開跑（獨立的即時小模型）。
-- [ ] 到四樓的 RTX 3060 電腦執行 `install.ps1` 並實測（預期會選到 `nvidia-high`，Breeze-ASR-25）。
+- [ ] 到四樓的 RTX 3060 電腦執行 `install.ps1` 並實測（預期會選到 `nvidia-high`，Whisper large-v3-turbo）。
 
 **候選**（還沒跟使用者確認）：
 

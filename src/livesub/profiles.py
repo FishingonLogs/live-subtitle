@@ -7,6 +7,9 @@ from dataclasses import asdict, dataclass, replace
 from .hardware import HardwareInfo
 
 
+CPU_ONLY_NOTICE = "本機沒有支援的加速硬體（NVIDIA 顯卡或 Intel 內顯），以 CPU 執行，字幕會延遲數秒；AMD 內顯目前不支援加速。"
+
+
 @dataclass(frozen=True)
 class Profile:
     name: str
@@ -26,13 +29,18 @@ class Profile:
     partial_model: str = ""
     extra: str = "none"  # 需要的 pyproject extra
 
+    @property
+    def is_cpu_only(self) -> bool:
+        return self.asr_device == "cpu"
+
     def to_dict(self) -> dict:
         return asdict(self)
 
 
 PROFILES: dict[str, Profile] = {p.name: p for p in [
-    Profile("nvidia-high", "NVIDIA 高階（VRAM ≥ 8GB）", "faster-whisper", "breeze-asr-25", "cuda", "float16",
-            beam_final=5, partial_interval_s=0.3, mt_device="cuda", mt_compute_type="float16",
+    # Breeze-ASR-25 在 T4 上 p90 1.67 秒且幾乎不出標點；turbo 準確度只差約 2 個百分點、p90 0.72 秒
+    Profile("nvidia-high", "NVIDIA 高階（VRAM ≥ 8GB）", "faster-whisper", "whisper-large-v3-turbo", "cuda", "float16",
+            beam_final=3, partial_interval_s=0.3, mt_device="cuda", mt_compute_type="float16",
             fallback="nvidia-mid", extra="cuda"),
     Profile("nvidia-mid", "NVIDIA 中階（VRAM 4–8GB）", "faster-whisper", "whisper-large-v3-turbo", "cuda",
             "int8_float16", beam_final=3, partial_interval_s=0.3, mt_device="cuda", mt_compute_type="int8_float16",
@@ -47,10 +55,10 @@ PROFILES: dict[str, Profile] = {p.name: p for p in [
     Profile("intel-gpu-lite", "Intel 內顯輕量（OpenVINO）", "openvino", "ov-whisper-base", "GPU", "",
             beam_final=1, partial_interval_s=0.3, mt_device="cpu", mt_compute_type="int8",
             fallback="cpu-high", extra="intel"),
-    Profile("cpu-high", "CPU（6 核以上）", "faster-whisper", "whisper-small", "cpu", "int8",
+    Profile("cpu-high", "CPU（無加速，字幕延遲數秒）", "faster-whisper", "whisper-small", "cpu", "int8",
             beam_final=1, partial_interval_s=0.0, mt_device="cpu", mt_compute_type="int8",
             max_segment_s=6.0, fallback="cpu-low"),
-    Profile("cpu-low", "CPU 輕量", "faster-whisper", "whisper-base", "cpu", "int8",
+    Profile("cpu-low", "CPU 輕量（無加速，字幕延遲數秒）", "faster-whisper", "whisper-base", "cpu", "int8",
             beam_final=1, partial_interval_s=2.0, mt_device="cpu", mt_compute_type="int8",
             max_segment_s=6.0, fallback=None),
 ]}

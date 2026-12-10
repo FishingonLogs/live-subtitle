@@ -761,7 +761,7 @@ class Pipeline:
         p = self._active_profile or self.profile
         s = self._cur
         return PipelineStatus(
-            state=self._state, profile=p.name, profile_label=p.label,
+            state=self._state, profile=p.name, profile_label=p.label, cpu_only=p.is_cpu_only,
             asr_model=self._asr_label(s, p),
             latency_s=self._median(s.latencies) if s else None,
             mt_latency_s=self._median(s.mt_latencies) if s else None,

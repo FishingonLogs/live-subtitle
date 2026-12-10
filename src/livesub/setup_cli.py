@@ -226,6 +226,8 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
             say("偵測到 NVIDIA 顯示卡，但 CUDA 無法使用（驅動或函式庫問題），改用 CPU 等級")
             p = profiles.select_profile(replace(hw, gpus=[g for g in hw.gpus if g.vendor != "nvidia"]), ov)
     say(f"初步等級：{p.name}（{p.label}）")
+    if p.is_cpu_only:
+        say(profiles.CPU_ONLY_NOTICE)
     audio, expected = bench_audio()
     log = []
     while p is not None:
@@ -318,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_shortcut:
         for lnk in create_shortcuts(Path(__file__).resolve().parents[2]):
             say(f"已建立捷徑：{lnk}")
+    if p.is_cpu_only:
+        say(profiles.CPU_ONLY_NOTICE)
     say(f"完成！使用等級：{p.label}。設定檔：{paths.config_file()}")
     return 0
 

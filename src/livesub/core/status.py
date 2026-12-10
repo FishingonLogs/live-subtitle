@@ -28,6 +28,7 @@ class PipelineStatus:
     state: PipelineState = PipelineState.IDLE
     profile: str = ""
     profile_label: str = ""
+    cpu_only: bool = False  # 以 CPU 執行（無加速硬體），面板顯示延遲提示
     asr_model: str = ""
     latency_s: float | None = None  # 最近一句 final 的延遲（句尾 → 出字）
     mt_latency_s: float | None = None  # 原文出現 → 譯文出現（中位數）

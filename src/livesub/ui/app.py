@@ -37,7 +37,8 @@ class LiveSubApp(QObject):
         self.settings = settings
         self.config_path = config_path
         self.source_file = source_file
-        self._status = PipelineStatus(profile=profile.name, profile_label=profile.label)
+        self._status = PipelineStatus(profile=profile.name, profile_label=profile.label,
+                                      cpu_only=profile.is_cpu_only)
         self._restart_pending = False
         self._quitting = False
 

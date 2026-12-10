@@ -232,3 +232,11 @@ def test_status_shows_live_partial_latency(panel):
     text = panel.status_label.text()
     assert "即時 0.3 秒" in text and "定稿 0.9 秒" in text
     assert text.index("即時") < text.index("定稿")
+
+
+def test_cpu_only_status_shows_notice(panel):
+    from livesub.profiles import CPU_ONLY_NOTICE
+    panel.set_status(PipelineStatus(state=PipelineState.RUNNING, cpu_only=True))
+    assert panel.warning_label.text() == CPU_ONLY_NOTICE
+    panel.set_status(PipelineStatus(state=PipelineState.RUNNING, cpu_only=False))
+    assert not panel.warning_label.text()

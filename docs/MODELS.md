@@ -29,6 +29,7 @@
 
 ### 備註
 
+- **Breeze-ASR-25**：仍保留在模型清單，但 2026-12 第二輪測試後不再是任何等級的預設（T4 上 p90 1.67 秒，且中文幾乎沒有標點）。
 - **Breeze-ASR-25 的 CT2 轉檔**：上傳者是個人帳號。若要完全不依賴第三方轉檔，可以從 MediaTek 官方 repo 自行轉換：
   ```
   ct2-transformers-converter --model MediaTek-Research/Breeze-ASR-25 --output_dir breeze25-ct2 \

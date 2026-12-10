@@ -40,6 +40,19 @@ def test_select_profile_table(info, ov, expected):
     assert profiles.select_profile(info, openvino_gpu=ov).name == expected
 
 
+def test_nvidia_high_uses_turbo():
+    p = profiles.select_profile(_info([NV(8188)]))
+    assert (p.asr_model, p.asr_compute_type, p.beam_final) == ("whisper-large-v3-turbo", "float16", 3)
+    assert "breeze-asr-25" in models.REGISTRY
+    assert all(q.asr_model != "breeze-asr-25" for q in profiles.PROFILES.values())
+
+
+def test_is_cpu_only_follows_device():
+    cpu = {n for n, p in profiles.PROFILES.items() if p.is_cpu_only}
+    assert cpu == {"cpu-high", "cpu-low"}
+    assert all("無加速" in profiles.PROFILES[n].label for n in cpu)
+
+
 def test_threads_leave_headroom():
     assert profiles.select_profile(_info([], cores=16, ram=32)).cpu_threads == 8
     assert profiles.select_profile(_info([], cores=2, ram=8)).cpu_threads == 2

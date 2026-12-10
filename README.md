@@ -59,17 +59,22 @@ macOS / Linux 執行 `sh install.sh`，目前以 CPU 模式為主。
 .\.venv\Scripts\python.exe -m livesub --source 某個音檔.wav
 ```
 
+## 支援硬體
+
+- NVIDIA 顯卡（CUDA）與 Intel 內顯（OpenVINO）有加速。
+- AMD 內顯，以及沒有獨顯或內顯的電腦，只能以 CPU 執行，字幕會延遲數秒，不建議用於即時字幕。安裝程式與面板會在這種情況顯示提示。
+
 ## 硬體等級
 
 | 等級 | 條件 | 定稿模型 | 邊講邊出字 |
 |---|---|---|---|
-| nvidia-high | NVIDIA VRAM ≥ 8 GB | Breeze-ASR-25（MediaTek，繁中與中英夾雜強化） | 同一模型，每 0.3 秒 |
+| nvidia-high | NVIDIA VRAM ≥ 8 GB | Whisper large-v3-turbo（float16） | 同一模型，每 0.3 秒 |
 | nvidia-mid | NVIDIA 4–8 GB | Whisper large-v3-turbo | 同一模型，每 0.3 秒 |
 | nvidia-low | NVIDIA < 4 GB | Whisper small | 同一模型，每 0.3 秒 |
 | intel-gpu | Intel Arc / Iris Xe 內顯 | Whisper small（OpenVINO） | Whisper base，獨立引擎並行 |
 | intel-gpu-lite | 內顯太慢或記憶體 < 8 GB | Whisper base（OpenVINO） | 同一模型，每 0.3 秒 |
-| cpu-high | 6 核以上 | Whisper small | 無（分段字幕） |
-| cpu-low | 其他 | Whisper base | 每 2 秒 |
+| cpu-high | 6 核以上（無加速，字幕延遲數秒） | Whisper small | 無（分段字幕） |
+| cpu-low | 其他（無加速，字幕延遲數秒） | Whisper base | 每 2 秒 |
 
 說話時字幕會先以淡色出現（「即時」），講完一句後換成定稿文字並附上翻譯。面板會顯示兩種延遲：
 
