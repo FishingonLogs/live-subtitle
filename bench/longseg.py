@@ -301,12 +301,14 @@ def latency_stats(asr_s: list[float], mt_s: list, durs: list[float], forced: lis
 # ---------------------------------------------------------------- 主流程 ----
 
 def run_longseg(streams: list[Stream], asr_fn, mt_fn, lang: str, tgt: str, max_segment_s: float = 8.0,
-                vad=None, cfg=None, doc_error=None, norm_ref=None, norm_hyp=None) -> dict:
+                vad=None, cfg=None, doc_error=None, norm_ref=None, norm_hyp=None, final_ctx=None) -> dict:
     """asr_fn(audio)->(text, sec)；mt_fn(text)->(text, sec) 或 None（不測翻譯）。
 
     回傳 dict：stats（延遲／段長）、doc_error（整串 CER/WER）、per_stream、mt_pairs
     （對齊後的 (src_ref, hyp, ref) 句對，交給 colab_bench.score_mt）。doc_error 可注入（測試用）。
+    final_ctx(stream_audio, segs, k) 回傳 context manager，包住第 k 段的 final 辨識（用來在 final 進行時同時跑 partial）。
     """
+    from contextlib import nullcontext
     from dataclasses import replace
 
     if doc_error is None:
@@ -326,8 +328,9 @@ def run_longseg(streams: list[Stream], asr_fn, mt_fn, lang: str, tgt: str, max_s
     for si, st in enumerate(streams):
         segs = segment_stream(st.audio, max_segment_s, vad, replace(cfg) if cfg else None)
         texts, trs = [], []
-        for sg in segs:
-            t, a = asr_fn(sg.audio)
+        for k, sg in enumerate(segs):
+            with final_ctx(st.audio, segs, k) if final_ctx else nullcontext():
+                t, a = asr_fn(sg.audio)
             asr_s.append(float(a))
             durs.append(sg.duration)
             forced.append(sg.forced)

@@ -118,3 +118,172 @@ def test_default_beam_from_profiles():
 def test_lang_counts():
     assert D.lang_counts(1, ["zh", "en"]) == {"zh": 1, "en": 0}
     assert D.lang_counts(4, ["zh", "en"]) == {"zh": 2, "en": 2}
+
+
+class FakeResult:
+    def __init__(self, language, text="hi", seconds=0.1):
+        self.text, self.language, self.seconds = text, language, seconds
+        self.no_speech_prob = self.avg_logprob = None
+
+
+class FakeASR:
+    def __init__(self, langs):
+        self.langs, self.calls, self.seen = list(langs), 0, []
+
+    def transcribe(self, audio, language=None, prompt=None, final=True):
+        self.seen.append((language, final))
+        return FakeResult(language or self.langs.pop(0))
+
+
+def test_make_fns_language_modes_and_stats():
+    asr = FakeASR(["zh", "en", "ja"])
+    ls = D.new_lang_stats()
+    fn, _ = D.make_fns(asr, None, "zh", "en", "auto", ls)
+    for _ in range(3):
+        fn(np.zeros(10, np.float32))
+    assert [x[0] for x in asr.seen] == [None] * 3 and all(x[1] for x in asr.seen)
+    assert ls["detected"] == {"zh": 1, "en": 1, "other": 1}
+    asr2 = FakeASR([])
+    fn2, _ = D.make_fns(asr2, None, "en", "zh", "fixed")
+    fn2(np.zeros(10, np.float32))
+    assert asr2.seen == [("en", True)]
+
+
+def test_instrument_engine_calls_counts_reruns():
+    class OV:
+        def _generate(self, a, lang, prompt):
+            return lang
+
+        def transcribe(self, a, language=None, prompt=None, final=True):
+            self._generate(a, language, prompt)
+            if language is None:
+                self._generate(a, "zh", prompt)
+            return FakeResult("zh")
+
+    class FW:
+        class model:
+            @staticmethod
+            def transcribe(*a, **k):
+                return 1
+
+    ov = OV()
+    c = D.instrument_engine_calls(ov)
+    ls = D.new_lang_stats()
+    fn, _ = D.make_fns(ov, None, "zh", "en", "auto", ls)
+    fn(np.zeros(10, np.float32))
+    fn(np.zeros(10, np.float32))
+    st = D.finish_lang_stats(ls, c, "auto")
+    assert st["reruns"] == 2 and st["rerun_ratio"] == 1.0
+    fw = FW()
+    c2 = D.instrument_engine_calls(fw)
+    fw.model.transcribe()
+    assert c2["calls"] == 1
+    assert D.instrument_engine_calls(object()).get("unsupported")
+
+
+def test_parse_args_new_options():
+    a = D.parse_args([])
+    assert a.language == "auto" and not a.with_partial and a.mt_threads == 2 and a.tag == ""
+    assert D.seg_overrides(a) == {}
+    a = D.parse_args(["--language", "fixed", "--with-partial", "--mt-threads", "4", "--tag", "x",
+                      "--seg-cut-search-s", "3.5", "--seg-end-silence-s", "0.3", "--seg-cut-min-gap-frames", "2"])
+    assert a.language == "fixed" and a.with_partial and a.mt_threads == 4 and a.tag == "x"
+    assert D.seg_overrides(a) == {"cut_search_s": 3.5, "end_silence_s": 0.3, "cut_min_gap_frames": 2}
+    with pytest.raises(SystemExit):
+        D.parse_args(["--mt-threads", "0"])
+    with pytest.raises(SystemExit):
+        D.parse_args(["--language", "zh"])
+
+
+def tone_stream():
+    t = np.arange(SR * 5) / SR
+    tone = (0.3 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+    gap = np.zeros(SR, np.float32)
+    return L.Stream("zh", np.concatenate([gap, tone, gap, tone, gap]), [L.RefSentence(1, 6, "中", "中", "a")] * 2)
+
+
+def test_seg_overrides_reach_segmenter_and_config():
+    from livesub.core.segmenter import SegmenterConfig
+
+    seen = []
+
+    class SpyVAD(EnergyVAD):
+        pass
+
+    cfg = SegmenterConfig(**D.seg_overrides(D.parse_args(["--seg-end-silence-s", "0.2"])))
+    segs = L.segment_stream(tone_stream().audio, 8.0, SpyVAD(), cfg)
+    assert len(segs) == 2 and cfg.end_silence_s == 0.2
+    d = D.seg_config_dict(P, {"end_silence_s": 0.2})
+    assert d["end_silence_s"] == 0.2 and d["max_segment_s"] == 8.0 and d["overrides"] == {"end_silence_s": 0.2}
+
+
+def test_partial_sim_runs_during_final_and_records():
+    import time as _t
+
+    calls = []
+
+    def pfn(audio):
+        calls.append(len(audio))
+        _t.sleep(0.01)
+        return "x", 0.01
+
+    sim = D.PartialSim(pfn, interval_s=0.02)
+    segs = [L.Seg(np.zeros(1), 0.0, 1.0, False), L.Seg(np.zeros(1), 0.5, 4.0, False)]
+    audio = np.zeros(SR * 5, np.float32)
+    with sim.during(audio, segs, 0):
+        _t.sleep(0.3)
+    assert len(sim.latencies) >= 3 and sim.n_overlapped == 1
+    assert all(n >= 0.4 * SR for n in calls) and calls == sorted(calls)
+    n = len(sim.latencies)
+    with sim.during(audio, segs, 1):  # 最後一段沒有下一段
+        _t.sleep(0.05)
+    assert len(sim.latencies) == n and sim.n_overlapped == 1
+    st = sim.stats()
+    assert st["n_partials"] == n and st["latency_s"]["p50"] == 0.01
+
+
+def test_measure_lang_with_partial_and_assemble():
+    sim = D.PartialSim(lambda a: ("p", 0.05), interval_s=0.01)
+    r = D.measure_lang("zh", [tone_stream()], lambda a: ("中文", 0.2), lambda t: ("en", 0.1), P, EnergyVAD(), 1,
+                       partial=sim)
+    assert r["partial"]["n_finals_overlapped"] == 1 and "_partial_s" in r
+
+    class A(Args):
+        with_partial = True
+        language = "fixed"
+        mt_threads = 4
+        tag = "t1"
+
+    res = D.assemble(A, P, host(), None, "none", [r], {}, {"zh": [1]}, None, {"end_silence_s": 0.3})
+    cfg = res["config"]
+    assert cfg["partial_measured"] is True and cfg["tag"] == "t1" and cfg["mt_threads"] == 4
+    assert cfg["language_mode"] == "fixed" and cfg["segmenter"]["overrides"] == {"end_silence_s": 0.3}
+    assert "_partial_s" not in res["by_lang"][0]
+    md = D.render_md(res)
+    assert "partial（模擬）" in md and "近似" in md and "標籤：t1" in md
+    json.dumps(res, ensure_ascii=False)
+
+
+def test_assemble_partial_not_supported_note():
+    class A(Args):
+        with_partial = True
+
+    r = lang_res("zh", raw([0.5], [None]))
+    res = D.assemble(A, P, host(), None, "none", [r], {}, {"zh": [1]}, "共用引擎不模擬")
+    assert res["config"]["partial_measured"] is False
+    assert "未模擬：共用引擎不模擬" in D.render_md(res)
+
+
+def test_run_longseg_final_ctx_called_per_segment():
+    from contextlib import contextmanager
+
+    log_ = []
+
+    @contextmanager
+    def ctx(audio, segs, k):
+        log_.append(k)
+        yield
+
+    L.run_longseg([tone_stream()], lambda a: ("t", 0.1), None, "zh", "en", vad=EnergyVAD(), final_ctx=ctx,
+                  doc_error=lambda *a: 0.0)
+    assert log_ == [0, 1]
