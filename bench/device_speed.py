@@ -116,6 +116,8 @@ def make_profile(a):
         p = dataclasses.replace(p, max_segment_s=a.max_segment_s)
     if getattr(a, "partial_interval_s", None) is not None:
         p = dataclasses.replace(p, partial_interval_s=a.partial_interval_s)
+    if getattr(a, "partial_model", None):
+        p = dataclasses.replace(p, partial_model=a.partial_model)
     return p
 
 
@@ -599,6 +601,8 @@ def parse_args(argv=None):
                     help="final 進行時另開執行緒用獨立 partial 引擎（等級的 partial_model）對下一段已累積音訊反覆辨識，模擬內顯互搶")
     ap.add_argument("--partial-device", default=None,
                     help="partial 引擎的裝置（預設同 final；例：CPU＝partial 改在 CPU 跑、不搶內顯）")
+    ap.add_argument("--partial-model", default=None,
+                    help="覆寫 partial 模型（例：intel-gpu-lite 用 ov-whisper-base，以獨立引擎並行模擬共用引擎時 partial 佔住引擎的等待；並行比 App 的排隊更嚴，是上限估計）")
     ap.add_argument("--partial-interval-s", type=float, default=None,
                     help="覆寫等級的 partial_interval_s（兩次 partial 起點的最小間隔）")
     ap.add_argument("--mt-threads", type=int, default=2, help="quickmt（CTranslate2）CPU threads（App 預設 2）")

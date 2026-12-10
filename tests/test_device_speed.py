@@ -196,6 +196,7 @@ def test_parse_args_new_options():
     assert a.partial_device is None and a.partial_interval_s is None
     a = D.parse_args(["--with-partial", "--partial-device", "CPU", "--partial-interval-s", "0.8"])
     assert a.partial_device == "CPU" and a.partial_interval_s == 0.8
+    assert D.parse_args(["--partial-model", "ov-whisper-base"]).partial_model == "ov-whisper-base"
 
 
 def tone_stream():
