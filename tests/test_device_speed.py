@@ -246,7 +246,7 @@ def test_measure_lang_with_partial_and_assemble():
     sim = D.PartialSim(lambda a: ("p", 0.05), interval_s=0.01)
     r = D.measure_lang("zh", [tone_stream()], lambda a: ("中文", 0.2), lambda t: ("en", 0.1), P, EnergyVAD(), 1,
                        partial=sim)
-    assert r["partial"]["n_finals_overlapped"] == 1 and "_partial_s" in r
+    assert r["partial"]["n_finals_overlapped"] + r["partial"]["n_finals_without_partial"] == 1 and "_partial_s" in r
 
     class A(Args):
         with_partial = True
@@ -254,7 +254,7 @@ def test_measure_lang_with_partial_and_assemble():
         mt_threads = 4
         tag = "t1"
 
-    res = D.assemble(A, P, host(), None, "none", [r], {}, {"zh": [1]}, None, {"end_silence_s": 0.3})
+    res = D.assemble(A, P, host(), None, "quickmt@cpu", [r], {}, {"zh": [1]}, None, {"end_silence_s": 0.3})
     cfg = res["config"]
     assert cfg["partial_measured"] is True and cfg["tag"] == "t1" and cfg["mt_threads"] == 4
     assert cfg["language_mode"] == "fixed" and cfg["segmenter"]["overrides"] == {"end_silence_s": 0.3}
@@ -287,3 +287,65 @@ def test_run_longseg_final_ctx_called_per_segment():
     L.run_longseg([tone_stream()], lambda a: ("t", 0.1), None, "zh", "en", vad=EnergyVAD(), final_ctx=ctx,
                   doc_error=lambda *a: 0.0)
     assert log_ == [0, 1]
+
+
+def _two_segs():
+    return [L.Seg(np.zeros(1), 0.0, 1.0, False), L.Seg(np.zeros(1), 0.5, 4.0, False)], np.zeros(SR * 5, np.float32)
+
+
+def test_partial_sim_error_is_recorded_and_flags_report():
+    import time as _t
+
+    def boom(audio):
+        raise RuntimeError("oops")
+
+    sim = D.PartialSim(boom, interval_s=0.01)
+    segs, audio = _two_segs()
+    with sim.during(audio, segs, 0):
+        _t.sleep(0.1)
+    st = sim.stats()
+    assert st["n_errors"] == 1 and "RuntimeError: oops" in st["first_error"] and st["n_finals_overlapped"] == 0
+    assert st["n_finals_without_partial"] == 1
+
+    r = lang_res("zh", raw([0.5], [None]))
+    r["partial"], r["_partial_s"] = st, []
+
+    class A(Args):
+        with_partial = True
+
+    res = D.assemble(A, P, host(), None, "none", [r], {}, {"zh": [1]})
+    assert res["config"]["partial_measured"] is False and "oops" in res["config"]["partial_error"]
+    assert "partial 模擬有錯誤，本次 final 延遲不可信" in D.render_md(res)
+
+
+def test_partial_sim_fast_final_counts_without_partial_and_tail():
+    sim = D.PartialSim(lambda a: ("x", 0.01), interval_s=0.01)
+    segs, audio = _two_segs()
+    segs[1].start = 0.95  # final 一開始下一段只累積 0.05s < 0.4s
+    with sim.during(audio, segs, 0):
+        pass
+    segs[1].start = 0.5
+    st = sim.stats()
+    assert st["n_finals_overlapped"] == 0 and st["n_finals_without_partial"] == 1 and st["n_partials"] == 0
+
+    import time as _t
+
+    def slow(audio):
+        _t.sleep(0.2)
+        return "x", 0.2
+
+    sim2 = D.PartialSim(slow, interval_s=0.01)
+    with sim2.during(audio, segs, 0):
+        _t.sleep(0.1)  # partial 還在跑時 final 結束
+    s2 = sim2.stats()
+    assert s2["n_tail"] == 1 and s2["n_partials"] == 1 and s2["n_finals_overlapped"] == 1
+
+
+def test_mt_threads_none_when_not_cpu_quickmt():
+    class A(Args):
+        mt_threads = 4
+
+    r = lang_res("zh", raw([0.5], [None]))
+    assert D.assemble(A, P, host(), None, "quickmt@cuda", [r], {}, {"zh": [1]})["config"]["mt_threads"] is None
+    assert D.assemble(A, P, host(), None, "quickmt@cpu", [r], {}, {"zh": [1]})["config"]["mt_threads"] == 4
+    assert "此設定無效" in D.render_md(D.assemble(A, P, host(), None, "none", [r], {}, {"zh": [1]}))

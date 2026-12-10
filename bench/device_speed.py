@@ -217,7 +217,11 @@ class PartialSim:
     def __init__(self, partial_fn, interval_s: float, min_s: float = 0.4, sr: int = longseg.SR):
         self.partial_fn, self.interval_s, self.min_s, self.sr = partial_fn, interval_s, min_s, sr
         self.latencies: list[float] = []
-        self.n_overlapped = 0
+        self.n_overlapped = 0  # final 期間實際跑過至少一次 partial 的次數
+        self.n_without = 0  # final 期間一次 partial 都沒跑到（final 太快、或下一段累積不足）
+        self.n_tail = 0  # 跨過 final 結束才完成的 partial 次數（延遲照算）
+        self.n_errors = 0
+        self.first_error: str | None = None
 
     @contextmanager
     def during(self, audio, segs, k):
@@ -227,6 +231,7 @@ class PartialSim:
         cur, nxt = segs[k], segs[k + 1]
         stop = threading.Event()
         t0 = time.perf_counter()
+        ran = [0]
 
         def loop():
             last = None
@@ -240,21 +245,33 @@ class PartialSim:
                     stop.wait(0.01)
                     continue
                 last = time.perf_counter()
-                _, sec = self.partial_fn(audio[int(nxt.start * self.sr):int(T * self.sr)])
+                try:
+                    _, sec = self.partial_fn(audio[int(nxt.start * self.sr):int(T * self.sr)])
+                except Exception as e:
+                    self.n_errors += 1
+                    self.first_error = self.first_error or f"{type(e).__name__}: {e}"
+                    break
                 self.latencies.append(float(sec))
+                ran[0] += 1
+                if stop.is_set():
+                    self.n_tail += 1
 
         th = threading.Thread(target=loop, name="bench-partial", daemon=True)
-        self.n_overlapped += 1
         th.start()
         try:
             yield
         finally:
             stop.set()
             th.join()
+            if ran[0]:
+                self.n_overlapped += 1
+            else:
+                self.n_without += 1
 
     def stats(self) -> dict:
         return {"n_partials": len(self.latencies), "n_finals_overlapped": self.n_overlapped,
-                "latency_s": longseg.dist(self.latencies)}
+                "n_finals_without_partial": self.n_without, "n_tail": self.n_tail, "n_errors": self.n_errors,
+                "first_error": self.first_error, "latency_s": longseg.dist(self.latencies)}
 
 
 def make_partial_fn(asr_partial, lang: str, language_mode: str):
@@ -359,7 +376,7 @@ def render_md(res: dict) -> str:
         L.insert(1, f"- 標籤：{c['tag']}")
     sg = c.get("segmenter")
     if sg:
-        L += ["", "## 設定", "", f"- 語言模式：{c.get('language_mode', 'auto')}；MT threads：{c.get('mt_threads')}",
+        L += ["", "## 設定", "", f"- 語言模式：{c.get('language_mode', 'auto')}；MT threads：{c.get('mt_threads') if c.get('mt_threads') is not None else '-（MT 不在 CPU 或未用 quickmt，此設定無效）'}",
               "- 切段設定：" + ", ".join(f"{k}={v}" for k, v in sg.items() if k != "overrides")
               + (f"（覆寫：{sg['overrides']}）" if sg.get("overrides") else "（皆為 App 預設）")]
     ls = [(r["lang"], r["language_stats"]) for r in res["by_lang"] if r.get("language_stats")]
@@ -374,12 +391,17 @@ def render_md(res: dict) -> str:
         L.append("- 重跑次數＝底層推論呼叫數 − transcribe 次數；fixed 模式應為 0。引擎回報的語言已是限縮 zh/en 之後的結果，「其他」通常為 0。")
     if c.get("with_partial") or c.get("partial_measured") or c.get("partial_note"):
         L += ["", "## partial（模擬）", ""]
-        if c.get("partial_measured"):
-            pt = c["partial"]
-            L += [f"- partial 次數 {pt['n_partials']}（跨 {pt['n_finals_overlapped']} 次 final）；單次 partial 推論耗時 p50 / p90 / max："
+        pt = c.get("partial")
+        if pt and pt.get("n_errors"):
+            L += [f"- **partial 模擬有錯誤，本次 final 延遲不可信**：{c.get('partial_error')}"]
+        if c.get("partial_measured") or (pt and pt.get("n_errors")):
+            L += [f"- partial 次數 {pt['n_partials']}（{pt['n_finals_overlapped']} 次 final 期間實際跑到 partial，"
+                  f"{pt['n_finals_without_partial']} 次沒跑到）；其中 {pt['n_tail']} 次跨過 final 結束才完成（延遲照算）；單次 partial 推論耗時 p50 / p90 / max："
                   f"{_d3(pt['latency_s'])} 秒",
                   "- 方案：第 k 段 final 開始時（串流時間＝該段結尾），另一執行緒以獨立 partial 引擎對「第 k+1 段已累積的音訊」"
                   "反覆辨識（引擎一空就取最新、起點至少間隔 partial_interval_s、累積 < 0.4s 不跑、累積到該段結尾即停），直到 final 完成。",
+                  "- 方向：本模擬只涵蓋 final 進行期間的競爭，未模擬第 k 段自己說話期間的 partial 與排隊等待，"
+                  "因此 final 延遲是下限估計（實際 App 可能更慢）。",
                   "- 近似：(1) 離線依序跑，final 不含排隊等待，只反映與 partial 的算力互搶；(2) 只模擬「final 進行中」的 partial，"
                   "段落自己說話期間、沒有 final 在跑時的 partial 不算；(3) partial 延遲＝單次推論秒數，不含 App 的等待引擎與事件傳遞；"
                   "(4) partial 語言參數沿用 --language（App auto 模式用 partial 偵測到的語言當 hint）；(5) 音訊以實際流逝時間取樣，不做播放。"]
@@ -467,16 +489,21 @@ def assemble(a, p, host, asr, mt_name, by_lang, skipped, streams, partial_note=N
            "compute_type": p.asr_compute_type or None, "cpu_threads": p.cpu_threads,
            "partial_interval_s": p.partial_interval_s, "partial_model": getattr(p, "partial_model", None),
            "partial_measured": False, "tag": getattr(a, "tag", "") or None,
-           "language_mode": getattr(a, "language", "auto"), "mt_threads": getattr(a, "mt_threads", 2),
+           "language_mode": getattr(a, "language", "auto"), "mt_threads": getattr(a, "mt_threads", 2) if mt_name.startswith("quickmt@cpu") else None,
            "segmenter": seg_config_dict(p, seg_overrides)}
     if getattr(a, "with_partial", False):
         cfg["with_partial"] = True
         pl = [x for r in by_lang for x in r.get("_partial_s", [])]
-        cfg["partial_measured"] = any("partial" in r for r in by_lang)
+        ps = [r["partial"] for r in by_lang if "partial" in r]
         cfg["partial_note"] = partial_note
-        if cfg["partial_measured"]:
-            cfg["partial"] = {"n_partials": len(pl), "n_finals_overlapped": sum(r["partial"]["n_finals_overlapped"] for r in by_lang if "partial" in r),
-                              "latency_s": longseg.dist(pl)}
+        if ps:
+            agg = {k: sum(x[k] for x in ps) for k in ("n_finals_overlapped", "n_finals_without_partial", "n_tail", "n_errors")}
+            err = next((x["first_error"] for x in ps if x["first_error"]), None)
+            cfg["partial"] = {"n_partials": len(pl), **agg, "first_error": err, "latency_s": longseg.dist(pl)}
+            # 發生錯誤時 partial_measured=False 並附 partial_error：只看這個旗標的下游不會把壞掉的模擬當成「partial 幾乎不影響 final」
+            cfg["partial_measured"] = agg["n_errors"] == 0
+            if agg["n_errors"]:
+                cfg["partial_error"] = f"partial 模擬發生 {agg['n_errors']} 次錯誤，第一則：{err}"
     base = {"timestamp": time.strftime("%Y-%m-%d %H:%M"), "host": host, "config": cfg}
     if not by_lang:
         return {**base, "status": "incomplete", "pass": False, "strict_pass": False, "audio_s": 0,
