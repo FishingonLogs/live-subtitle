@@ -6,7 +6,7 @@
 
 - **已完成並推上 GitHub**：MVP（字幕列、控制面板、硬體分級自動安裝、中英翻譯）與「邊講邊出字」（commit `ad16428`）。
 - **測試**：一般 272 passed，slow 4 passed。
-- **開發機**（Core Ultra 7 155H + Arc 內顯）：已安裝，等級 `intel-gpu`（small 定稿＋base 即時）。設定與記錄檔在 `%LOCALAPPDATA%\live-subtitle\`。這台沒有建立桌面捷徑，用下面的指令啟動：
+- **開發機**（Core Ultra 7 155H + Arc 內顯）：已安裝，等級 `intel-gpu`（small 定稿＋base 即時）。2026-12-10 起 Intel 內顯預設改為 `intel-gpu-lite`（base 定稿），已存的自動選擇會在啟動時改用 lite。設定與記錄檔在 `%LOCALAPPDATA%\live-subtitle\`。這台沒有建立桌面捷徑，用下面的指令啟動：
 
   ```powershell
   .\.venv\Scripts\pythonw.exe -m livesub --start

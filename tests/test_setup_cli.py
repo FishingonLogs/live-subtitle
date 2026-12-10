@@ -171,3 +171,34 @@ def test_nvidia_low_skips_intel_levels_without_usable_igpu(monkeypatch, capsys, 
     name, ensured, _ = _run_choose(monkeypatch, _hw(intel=intel), ov=ov)
     assert name == "cpu-high" and ensured == ["nvidia-low", "cpu-high"]
     assert "略過" in capsys.readouterr().out
+
+
+def test_main_forced_profile_is_kept_as_override(monkeypatch, tmp_path):
+    from livesub import config
+    _stub_choose(monkeypatch, "intel-gpu")
+    for k in ("LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "HOME"):
+        monkeypatch.setenv(k, str(tmp_path))
+    setup_cli.main(["--no-shortcut", "--profile", "intel-gpu"])
+    r = config.load().runtime
+    assert r.profile == "intel-gpu" and r.profile_override == "intel-gpu"
+    assert profiles.resolve(r).name == "intel-gpu"
+    setup_cli.main(["--no-shortcut"])
+    assert profiles.resolve(config.load().runtime).name == "intel-gpu"
+
+
+def test_choose_skips_cpu_high_on_few_cores(monkeypatch, capsys):
+    from livesub import hardware
+    hw = hardware.HardwareInfo(os="windows", arch="x86_64", cpu_name="x", physical_cores=4, logical_cores=8,
+                               ram_gb=16.0, gpus=[hardware.GPUInfo("intel", "UHD 620", 0)])
+    probed = []
+
+    def fake_probe(p, audio, expected):
+        probed.append(p.name)
+        return {"ok": p.name == "cpu-low", "error": "x", "text": "ok", "decode_5s": 0.1, "similarity": 1.0}
+
+    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, None))
+    monkeypatch.setattr(setup_cli, "ensure_models", lambda p: None)
+    monkeypatch.setattr(setup_cli, "probe", fake_probe)
+    monkeypatch.setattr(profiles, "probe_openvino_gpu", lambda: True)
+    p, _ = setup_cli.choose(hw, None, False)
+    assert p.name == "cpu-low" and "cpu-high" not in probed and "少於 6 核" in capsys.readouterr().out

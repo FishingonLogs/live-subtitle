@@ -82,3 +82,10 @@ def test_all_profile_models_registered():
 def test_get_unknown():
     with pytest.raises(KeyError):
         profiles.get("gpu-ultra")
+
+
+def test_resolve_migrates_auto_selected_intel_gpu_to_lite():
+    from types import SimpleNamespace as R
+    assert profiles.resolve(R(profile="intel-gpu", profile_override="", cpu_threads=4)).name == "intel-gpu-lite"
+    assert profiles.resolve(R(profile="", profile_override="intel-gpu", cpu_threads=4)).name == "intel-gpu"
+    assert profiles.resolve(R(profile="intel-gpu", profile_override="", cpu_threads=4), "intel-gpu").name == "intel-gpu"

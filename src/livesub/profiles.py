@@ -121,6 +121,8 @@ def resolve(runtime, cli_profile: str | None = None) -> Profile:
     from . import hardware
 
     name = cli_profile or runtime.profile_override or runtime.profile
+    if name == "intel-gpu" and not cli_profile and not runtime.profile_override:
+        name = "intel-gpu-lite"  # 12/10 前安裝自動選的 small 等級實測超標；手動指定的不動
     if name:
         p = get(name)
         threads = getattr(runtime, "cpu_threads", 0)

@@ -260,6 +260,9 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
                 break
             say(f"本機沒有可用的 Intel 內顯，略過 {nxt.label}")
             nxt = profiles.downgrade(nxt)
+        if nxt is not None and nxt.name == "cpu-high" and hw.physical_cores < 6:
+            say(f"CPU 少於 6 核，略過 {nxt.label}")  # 與 select_profile 的門檻一致；少核跑 small 比 base 慢
+            nxt = profiles.downgrade(nxt)
         p = profiles.with_threads(nxt, hw) if nxt else None
     raise SystemExit("所有等級都無法使用，請查看上方錯誤訊息")
 
@@ -317,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
 
     s = config.load()
     s.runtime.profile = p.name
+    if args.profile:  # 手動指定記成 override，執行期的自動遷移（intel-gpu → lite）不會動到它
+        s.runtime.profile_override = p.name
     s.runtime.cpu_threads = p.cpu_threads  # 依真實實體核心數校正的值，執行期沿用
     config.save(s)
     info = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "hardware": hw.to_dict(), "profile": p.name,
