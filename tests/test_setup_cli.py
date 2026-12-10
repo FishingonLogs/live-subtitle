@@ -148,7 +148,7 @@ def _run_choose(monkeypatch, hw, ov=True):
 
     def fake_probe(p, audio, expected):
         probed.append(p.name)
-        ok = p.name in ("cpu-high", "intel-gpu")
+        ok = p.name in ("cpu-high", "intel-gpu-lite")
         return {"ok": ok, "error": "x", "text": "ok", "decode_5s": 0.1, "similarity": 1.0, "partial_text": "ok"}
 
     monkeypatch.setattr(setup_cli, "cuda_ready", lambda: True)
@@ -161,9 +161,9 @@ def _run_choose(monkeypatch, hw, ov=True):
 
 
 def test_nvidia_low_falls_back_to_intel_gpu_when_available(monkeypatch):
-    assert profiles.PROFILES["nvidia-low"].fallback == "intel-gpu"
+    assert profiles.PROFILES["nvidia-low"].fallback == "intel-gpu-lite"
     name, ensured, _ = _run_choose(monkeypatch, _hw(intel=True))
-    assert name == "intel-gpu" and ensured == ["nvidia-low", "intel-gpu"]
+    assert name == "intel-gpu-lite" and ensured == ["nvidia-low", "intel-gpu-lite"]
 
 
 @pytest.mark.parametrize("intel,ov", [(False, None), (True, False)])

@@ -71,8 +71,8 @@ macOS / Linux 執行 `sh install.sh`，目前以 CPU 模式為主。
 | nvidia-high | NVIDIA VRAM ≥ 8 GB | Whisper large-v3-turbo（float16） | 同一模型，每 0.3 秒 |
 | nvidia-mid | NVIDIA 4–8 GB | Whisper large-v3-turbo | 同一模型，每 0.3 秒 |
 | nvidia-low | NVIDIA < 4 GB | Whisper small | 同一模型，每 0.3 秒 |
-| intel-gpu | Intel Arc / Iris Xe 內顯 | Whisper small（OpenVINO） | Whisper base，獨立引擎並行 |
-| intel-gpu-lite | 內顯太慢或記憶體 < 8 GB | Whisper base（OpenVINO） | 同一模型，每 0.3 秒 |
+| intel-gpu-lite | Intel 內顯（預設） | Whisper base（OpenVINO） | 同一模型，每 0.3 秒 |
+| intel-gpu | 只能用 `--profile intel-gpu` 手動指定 | Whisper small（OpenVINO） | Whisper base，獨立引擎並行 |
 | cpu-high | 6 核以上（無加速，字幕延遲數秒） | Whisper small | 無（分段字幕） |
 | cpu-low | 其他（無加速，字幕延遲數秒） | Whisper base | 每 2 秒 |
 
@@ -83,9 +83,7 @@ macOS / Linux 執行 `sh install.sh`，目前以 CPU 模式為主。
 
 翻譯所有等級都使用 [quickmt](https://huggingface.co/quickmt)，每句約 0.1–0.2 秒。
 
-**實測**：在 Intel Core Ultra 7 155H 加 Arc 內顯上，自動選擇 `intel-gpu`。用麥克風實測，即時中位數 0.34 秒，定稿中位數 1.25 秒。
-
-內顯為什麼不用 turbo：turbo 定稿時會佔滿顯示卡，讓邊講邊出字卡到 3 秒，所以改用 small 定稿、base 即時，兩個引擎並行。
+**內顯為什麼預設用 base**：2026-12-10 在 i5-12500＋UHD 770 與 Core Ultra 7 155H＋Arc 實測。base 定稿 p90 是 0.6–0.8 秒。small 不開即時出字時約 1.5–1.6 秒，已在目標邊緣；加上 base 即時出字搶同一顆內顯後是 2.2–2.9 秒。base 的錯字率比 small 高：中文約多 5 個百分點，英文約多 3 個百分點。turbo 定稿時會佔滿顯示卡，讓邊講邊出字卡到 3 秒，所以內顯不用 turbo。
 
 **從舊版升級**：新版的內顯等級需要新的模型，請重新執行 `install.ps1`。沒有重跑的話，程式會退回較慢的等級，並在面板上提示。
 

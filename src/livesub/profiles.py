@@ -48,8 +48,9 @@ PROFILES: dict[str, Profile] = {p.name: p for p in [
             fallback="nvidia-low", extra="cuda"),
     Profile("nvidia-low", "NVIDIA 入門（VRAM < 4GB）", "faster-whisper", "whisper-small", "cuda", "int8_float16",
             beam_final=3, partial_interval_s=0.3, mt_device="cpu", mt_compute_type="int8",
-            fallback="intel-gpu", extra="cuda"),
-    # 內顯：turbo 定稿時會佔滿 GPU，讓邊講邊出字卡到 3 秒；改成 small 定稿＋base 即時，兩者並行互不阻塞
+            fallback="intel-gpu-lite", extra="cuda"),
+    # 內顯 small：只供 --profile 手動指定。12/10 實測（UHD 770／Arc）small 不開即時出字 p90 已在 1.5 秒邊緣，
+    # 加上 base 即時出字搶同一顆 GPU 後 2.2–2.9 秒，故不自動選用
     Profile("intel-gpu", "Intel 內顯（OpenVINO）", "openvino", "ov-whisper-small", "GPU", "",
             beam_final=1, partial_interval_s=0.2, mt_device="cpu", mt_compute_type="int8",
             fallback="intel-gpu-lite", extra="intel", partial_model="ov-whisper-base"),
@@ -81,8 +82,8 @@ def select_profile(hw: HardwareInfo, openvino_gpu: bool | None = None) -> Profil
             p = PROFILES["nvidia-low"]
     elif (hw.intel_gpu is not None and hw.arch == "x86_64" and hw.os in ("windows", "linux")
           and openvino_gpu is not False):
-        # small＋base 合計不到 400 MB，一般筆電都放得下；lite 只當校正太慢時的退路
-        p = PROFILES["intel-gpu"] if hw.ram_gb >= 7.5 else PROFILES["intel-gpu-lite"]
+        # 12/10 實測：base 定稿兩台 p90 0.6–0.8 秒；small 加即時出字兩台都超過 1.5 秒
+        p = PROFILES["intel-gpu-lite"]
     elif hw.physical_cores >= 6 and hw.ram_gb >= 7.5:
         p = PROFILES["cpu-high"]
     else:
