@@ -114,6 +114,8 @@ def make_profile(a):
         p = dataclasses.replace(p, beam_final=a.beam)
     if a.max_segment_s:
         p = dataclasses.replace(p, max_segment_s=a.max_segment_s)
+    if getattr(a, "partial_interval_s", None) is not None:
+        p = dataclasses.replace(p, partial_interval_s=a.partial_interval_s)
     return p
 
 
@@ -292,9 +294,10 @@ def build_partial_engine(a, p):
     if not getattr(p, "partial_model", "") or p.partial_interval_s <= 0:
         return None, ("此設定沒有獨立 partial 引擎（partial_model 為空或 partial_interval_s=0）："
                       "App 以共用引擎、final 優先排程，partial 只在引擎空閒時跑，不影響 final，本工具不模擬")
-    log(f"[模型] partial ASR {p.partial_model} on {p.asr_device}")
+    dev = getattr(a, "partial_device", None) or p.asr_device
+    log(f"[模型] partial ASR {p.partial_model} on {dev}")
     models.download(p.partial_model, progress=log)
-    return build_asr(dataclasses.replace(p, asr_model=p.partial_model)), None
+    return build_asr(dataclasses.replace(p, asr_model=p.partial_model, asr_device=dev)), None
 
 
 # ---------------------------------------------------------------- 結論 ----
@@ -415,7 +418,7 @@ def render_md(res: dict) -> str:
     L += ["", f"> 速度只代表這台機器在 {res.get('timestamp')} 的狀態（插電、溫度、背景程式都會影響）。",
           ("> 本次已模擬 partial 同時佔用裝置，見上方 partial 一節。" if c.get("partial_measured")
              else "> 本次只量 final 辨識；實際 App 另有 partial 辨識同時佔用裝置，實際延遲會更高。")
-          + (f"（此設定 partial 間隔 {c.get('partial_interval_s')}s，partial 模型 {c.get('partial_model') or '無'}）" if c else "")]
+          + (f"（此設定 partial 間隔 {c.get('partial_interval_s')}s，partial 模型 {c.get('partial_model') or '無'}{('@' + c['partial_device']) if c.get('partial_device') else ''}）" if c else "")]
     return "\n".join(L) + "\n"
 
 
@@ -488,6 +491,7 @@ def assemble(a, p, host, asr, mt_name, by_lang, skipped, streams, partial_note=N
            "n_streams": sum(len(v) for v in streams.values()), "repeat": a.repeat, "beam": p.beam_final,
            "compute_type": p.asr_compute_type or None, "cpu_threads": p.cpu_threads,
            "partial_interval_s": p.partial_interval_s, "partial_model": getattr(p, "partial_model", None),
+           "partial_device": (getattr(a, "partial_device", None) or p.asr_device) if getattr(a, "with_partial", False) else None,
            "partial_measured": False, "tag": getattr(a, "tag", "") or None,
            "language_mode": getattr(a, "language", "auto"), "mt_threads": getattr(a, "mt_threads", 2) if mt_name.startswith("quickmt@cpu") else None,
            "segmenter": seg_config_dict(p, seg_overrides)}
@@ -593,6 +597,10 @@ def parse_args(argv=None):
                     help="final 的語言參數：auto＝None（引擎自動判斷）；fixed＝傳入該串流已知的來源語言（zh/en，對應 App 選定來源語言）")
     ap.add_argument("--with-partial", action="store_true",
                     help="final 進行時另開執行緒用獨立 partial 引擎（等級的 partial_model）對下一段已累積音訊反覆辨識，模擬內顯互搶")
+    ap.add_argument("--partial-device", default=None,
+                    help="partial 引擎的裝置（預設同 final；例：CPU＝partial 改在 CPU 跑、不搶內顯）")
+    ap.add_argument("--partial-interval-s", type=float, default=None,
+                    help="覆寫等級的 partial_interval_s（兩次 partial 起點的最小間隔）")
     ap.add_argument("--mt-threads", type=int, default=2, help="quickmt（CTranslate2）CPU threads（App 預設 2）")
     ap.add_argument("--tag", default="", help="附加在輸出資料夾名與 json 的標籤，方便同機器多組比較")
     from livesub.core.segmenter import SegmenterConfig

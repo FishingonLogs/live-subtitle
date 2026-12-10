@@ -193,6 +193,9 @@ def test_parse_args_new_options():
         D.parse_args(["--mt-threads", "0"])
     with pytest.raises(SystemExit):
         D.parse_args(["--language", "zh"])
+    assert a.partial_device is None and a.partial_interval_s is None
+    a = D.parse_args(["--with-partial", "--partial-device", "CPU", "--partial-interval-s", "0.8"])
+    assert a.partial_device == "CPU" and a.partial_interval_s == 0.8
 
 
 def tone_stream():
@@ -253,9 +256,11 @@ def test_measure_lang_with_partial_and_assemble():
         language = "fixed"
         mt_threads = 4
         tag = "t1"
+        partial_device = "CPU"
 
     res = D.assemble(A, P, host(), None, "quickmt@cpu", [r], {}, {"zh": [1]}, None, {"end_silence_s": 0.3})
     cfg = res["config"]
+    assert cfg["partial_device"] == "CPU" and "@CPU" in D.render_md(res)
     assert cfg["partial_measured"] is True and cfg["tag"] == "t1" and cfg["mt_threads"] == 4
     assert cfg["language_mode"] == "fixed" and cfg["segmenter"]["overrides"] == {"end_silence_s": 0.3}
     assert "_partial_s" not in res["by_lang"][0]
