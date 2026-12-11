@@ -3,9 +3,13 @@
 import numpy as np
 import pytest
 
+from dataclasses import replace
+
 from livesub import profiles, setup_cli
 from livesub.core.asr import AsrResult
 
+# 手動 intel-gpu 已不出即時字；用「small＋獨立 base partial 引擎」的組合測試雙引擎校準
+DUAL = replace(profiles.get("intel-gpu"), partial_model="ov-whisper-base", partial_interval_s=0.2)
 AUDIO = np.zeros(16000 * 5, np.float32)
 
 
@@ -35,14 +39,14 @@ def engines(monkeypatch):
 
 
 def test_probe_loads_partial_engine_and_measures_under_load(engines):
-    p = profiles.get("intel-gpu")
+    p = DUAL
     r = setup_cli.probe(p, AUDIO, setup_cli.BENCH_TEXT)
     assert r["ok"] and r["partial_similarity"] == 1.0 and r["partial_s"] == 0.3
     assert engines[p.partial_model].calls >= 2  # 暖機＋定稿期間持續推論
 
 
 def test_probe_fails_when_partial_engine_broken(engines):
-    p = profiles.get("intel-gpu")
+    p = DUAL
     engines[p.partial_model] = Eng("", 0.1, fail=True)
     r = setup_cli.probe(p, AUDIO, setup_cli.BENCH_TEXT)
     assert not r["ok"] and "即時辨識模型" in r["error"]
@@ -54,7 +58,7 @@ def test_profile_without_partial_model_skips_partial_probe(engines):
 
 
 def test_partial_model_download_failure_does_not_abort(monkeypatch):
-    p = profiles.get("intel-gpu")
+    p = DUAL
     monkeypatch.setattr(setup_cli.models, "is_downloaded", lambda key: key != p.partial_model)
     monkeypatch.setattr(setup_cli.models, "verify", lambda key: [])
 
@@ -90,7 +94,7 @@ class FailsWhenBusy(Eng):
 
 
 def test_probe_fails_when_partial_breaks_under_load(engines):
-    p = profiles.get("intel-gpu")
+    p = DUAL
     engines[p.partial_model] = FailsWhenBusy(setup_cli.BENCH_TEXT, 0.1)
     r = setup_cli.probe(p, AUDIO, setup_cli.BENCH_TEXT)
     assert not r["ok"] and "並行時" in r["error"]
@@ -109,7 +113,7 @@ def test_probe_fails_when_partial_hangs(engines, monkeypatch):
             return AsrResult(self.text, "zh", None, None, self.seconds)
 
     monkeypatch.setattr(setup_cli, "PARTIAL_JOIN_S", 0.2)
-    p = profiles.get("intel-gpu")
+    p = DUAL
     engines[p.partial_model] = Hangs(setup_cli.BENCH_TEXT, 0.1)
     try:
         r = setup_cli.probe(p, AUDIO, setup_cli.BENCH_TEXT)
@@ -202,3 +206,82 @@ def test_choose_skips_cpu_high_on_few_cores(monkeypatch, capsys):
     monkeypatch.setattr(profiles, "probe_openvino_gpu", lambda: True)
     p, _ = setup_cli.choose(hw, None, False)
     assert p.name == "cpu-low" and "cpu-high" not in probed and "少於 6 核" in capsys.readouterr().out
+
+
+class SeqEng:
+    """依序回傳預先設定的耗時（final 與 partial 分開排）。"""
+    def __init__(self, finals, partials):
+        self.finals, self.partials = list(finals), list(partials)
+
+    def transcribe(self, audio, language=None, prompt=None, final=True):
+        q = self.finals if final else self.partials
+        return AsrResult(setup_cli.BENCH_TEXT, "zh", None, None, q.pop(0) if len(q) > 1 else q[0])
+
+
+def test_probe_decode_uses_median_of_three(monkeypatch):
+    eng = SeqEng([0.9, 0.2, 0.3], [0.1])
+    monkeypatch.setattr("livesub.core.asr.build_asr", lambda p: eng)
+    r = setup_cli.probe(profiles.get("cpu-high"), AUDIO, setup_cli.BENCH_TEXT)
+    assert r["decode_5s"] == 0.3
+
+
+def test_probe_shared_engine_measures_partial_wait(monkeypatch):
+    eng = SeqEng([0.5, 0.5, 0.5], [0.3, 0.1, 0.4, 0.2])  # 第一筆是暖機
+    monkeypatch.setattr("livesub.core.asr.build_asr", lambda p: eng)
+    r = setup_cli.probe(profiles.get("intel-gpu-lite"), AUDIO, setup_cli.BENCH_TEXT)
+    assert r["decode_5s"] == 0.5 and r["shared_wait_s"] == 0.25
+
+
+def _lite_choose(monkeypatch, decode, wait, ok=True, sim=1.0):
+    from livesub import hardware
+    hw = hardware.HardwareInfo(os="windows", arch="x86_64", cpu_name="x", physical_cores=8, logical_cores=16,
+                               ram_gb=16.0, gpus=[hardware.GPUInfo("intel", "Arc", 0)])
+    probed = []
+
+    def fake_probe(p, audio, expected):
+        probed.append(p.name)
+        if p.name != "intel-gpu-lite":
+            return {"ok": True, "text": "ok", "decode_5s": 0.1, "similarity": 1.0}
+        return {"ok": ok, "error": "x", "text": "ok", "decode_5s": decode, "shared_wait_s": wait, "similarity": sim}
+
+    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, None))
+    monkeypatch.setattr(setup_cli, "ensure_models", lambda p: None)
+    monkeypatch.setattr(setup_cli, "probe", fake_probe)
+    monkeypatch.setattr(profiles, "probe_openvino_gpu", lambda: True)
+    p, log = setup_cli.choose(hw, None, False)
+    return p.name, log, probed
+
+
+def test_lite_budget_is_one_second():
+    assert setup_cli.DECODE_BUDGET["intel-gpu-lite"] == 1.0
+
+
+def test_lite_within_budget_no_warning(monkeypatch):
+    name, log, _ = _lite_choose(monkeypatch, 0.6, 0.3)
+    assert name == "intel-gpu-lite" and not log[-1].get("slow_warning")
+
+
+def test_lite_slow_with_shared_wait_is_kept_with_warning(monkeypatch, capsys):
+    name, log, probed = _lite_choose(monkeypatch, 0.7, 0.4)  # 單看 0.7 合格，加共用等待 1.1 超標
+    assert name == "intel-gpu-lite" and probed == ["intel-gpu-lite"] and log[-1]["slow_warning"] is True
+    assert "插電" in capsys.readouterr().out
+
+
+def test_lite_wrong_output_still_downgrades(monkeypatch):
+    name, _, probed = _lite_choose(monkeypatch, 0.3, 0.1, sim=0.1)
+    assert name == "cpu-high" and probed == ["intel-gpu-lite", "cpu-high"]
+
+
+def test_lite_load_failure_still_downgrades(monkeypatch):
+    name, _, _ = _lite_choose(monkeypatch, 0, 0, ok=False)
+    assert name == "cpu-high"
+
+
+def test_main_prints_slow_warning_in_summary(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(setup_cli, "choose", lambda hw, forced, skip: (
+        profiles.PROFILES["intel-gpu-lite"], [{"ok": True, "slow_warning": True}]))
+    monkeypatch.setattr(setup_cli, "probe_translation", lambda p: {"ok": True})
+    for k in ("LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "HOME"):
+        monkeypatch.setenv(k, str(tmp_path))
+    setup_cli.main(["--no-shortcut"])
+    assert "插電" in capsys.readouterr().out

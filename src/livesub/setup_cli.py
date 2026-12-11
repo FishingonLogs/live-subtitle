@@ -23,12 +23,13 @@ from .profiles import Profile
 # 鏈上最後一個 GPU 等級放寬：再降下去是 CPU，只會更慢。
 DECODE_BUDGET = {
     "nvidia-high": 0.8, "nvidia-mid": 0.8, "nvidia-low": 0.8,
-    "intel-gpu": 1.2, "intel-gpu-lite": 1.4,
+    "intel-gpu": 1.2, "intel-gpu-lite": 1.0,  # lite 的 1.0：句尾靜音已占 0.5 秒，加上要等共用引擎的 partial，總預算 1.5 秒
     "cpu-high": 3.4, "cpu-low": 3.4,
 }
 PARTIAL_BUDGET = 0.6  # 獨立 partial 引擎在定稿同時進行時，單次推論的中位數上限（秒）
 PARTIAL_JOIN_S = 10.0  # 校正結束後等 partial 推論收尾的上限；超過就判定這一級不可用
 MIN_MATCHED_CHARS = 6  # 5 秒測試音至少要辨識出這麼多個對得上的字（擋住只輸出「的」之類的異常）
+SLOW_LITE_WARNING = "這台電腦內顯偏慢，字幕可能延遲超過 1.5 秒；筆電請插電並使用高效能電源模式。"
 SAFETY_MODEL = "whisper-base"  # CPU 保底：一律下載，離線時也能退回
 BENCH_TEXT = "大家好，歡迎參加今天的工作坊。我們今天要介紹圖書館的數位資源，以及如何查詢期刊論文。"
 
@@ -179,7 +180,11 @@ def probe(p: Profile, audio: np.ndarray, expected: str | None) -> dict:
         if th:
             th.start()
             started.wait(10)  # 確定 partial 已經在推論，定稿才開始量
-        runs = [eng.transcribe(audio, language="zh", final=True) for _ in range(2)]
+        runs = [eng.transcribe(audio, language="zh", final=True) for _ in range(3)]
+        if p.partial_interval_s > 0 and not p.partial_model and p.asr_backend == "openvino":
+            # 共用引擎：final 到的時候可能剛好有一次 partial 在跑，最壞要多等一次
+            res["shared_wait_s"] = round(float(np.median(
+                [eng.transcribe(audio[:16000 * 2], language="zh", final=False).seconds for _ in range(2)])), 2)
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
     finally:
@@ -195,7 +200,7 @@ def probe(p: Profile, audio: np.ndarray, expected: str | None) -> dict:
         if not partial_times:
             return {"ok": False, "error": f"即時辨識模型 {p.partial_model}：沒有量到任何推論"}
         res["partial_s"] = round(float(np.median(partial_times)), 2)
-    res.update(decode_5s=round(min(r.seconds for r in runs), 2), text=runs[-1].text,
+    res.update(decode_5s=round(float(np.median([r.seconds for r in runs])), 2), text=runs[-1].text,
                similarity=_similarity(runs[-1].text, expected))
     return res
 
@@ -238,7 +243,10 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
         if not r["ok"]:
             say(f"  失敗：{r['error']}")
         else:
+            wait = r.get("shared_wait_s", 0)
             say(f"  5 秒音訊解碼 {r['decode_5s']} 秒（上限 {DECODE_BUDGET[p.name]}），輸出：{r['text'][:40]}")
+            if "shared_wait_s" in r:
+                say(f"  共用引擎最壞多等一次即時辨識 {wait} 秒，合計 {round(r['decode_5s'] + wait, 2)} 秒")
             if "partial_s" in r:
                 say(f"  即時辨識 {r['partial_s']} 秒／次（上限 {PARTIAL_BUDGET}），輸出：{r['partial_text'][:40]}")
             sim, psim = r.get("similarity"), r.get("partial_similarity")
@@ -247,8 +255,13 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
                 say(f"  辨識結果不正確（相似度 {sim}），降一級")
             elif p.partial_model and ((psim is not None and psim < MIN_SIMILARITY) or not r["partial_text"].strip()):
                 say(f"  即時辨識結果不正確（相似度 {psim}），降一級")
-            elif skip_bench or forced or (r["decode_5s"] <= DECODE_BUDGET[p.name]
+            elif skip_bench or forced or (r["decode_5s"] + wait <= DECODE_BUDGET[p.name]
                                           and r.get("partial_s", 0) <= PARTIAL_BUDGET):
+                return p, log
+            elif p.name == "intel-gpu-lite":
+                # 輸出正確、只是偏慢：再退只會退到 CPU（更慢），所以保留並警告
+                r["slow_warning"] = True
+                say(f"  {SLOW_LITE_WARNING}")
                 return p, log
             else:
                 say("  太慢，降一級")
@@ -333,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
             say(f"已建立捷徑：{lnk}")
     if p.is_cpu_only:
         say(profiles.CPU_ONLY_NOTICE)
+    if log and log[-1].get("slow_warning"):
+        say(SLOW_LITE_WARNING)
     say(f"完成！使用等級：{p.label}。設定檔：{paths.config_file()}")
     return 0
 
