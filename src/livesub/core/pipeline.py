@@ -506,6 +506,8 @@ class Pipeline:
                     req = s.final_q.popleft()
                 else:
                     req, s.partial_slot = s.partial_slot, None
+            if req.kind == "partial" and s.guard.paused:
+                continue
             if req.kind == "final":
                 if not self._do_final(s, req):
                     return
@@ -533,6 +535,8 @@ class Pipeline:
                 if s.stop.is_set():
                     return
                 req, s.partial_slot = s.partial_slot, None
+            if s.guard.paused:
+                continue
             self._do_partial(s, req)
 
     def _do_final(self, s: _Session, req: _Req) -> bool:
@@ -728,7 +732,7 @@ class Pipeline:
         s.latencies.append(self._clock() - ev.emitted_at + silence)
         log.info("final #%d [%s%s] %.2fs asr=%.2fs：%s", ev.utt_id, lang, "/切段" if ev.forced else "",
                  s.latencies[-1], r.seconds, text)
-        if s.profile is not None and s.profile.partial_interval_s > 0:
+        if s.profile is not None and s.profile.partial_interval_s > 0 and not s.partials_off:
             self._guard_latency(s, lang, s.latencies[-1])
         self._remember_context(s, text, lang)
         self._queue_translation(s, line.id, text, lang)
@@ -739,6 +743,9 @@ class Pipeline:
             return
         log.info("final 延遲（%s）%s：partial 降載等級 %d", lang, "偏高" if level >= 1 else "恢復", level)
         if level >= PAUSED:
+            with s.asr_cv:  # 暫停：已排隊的 partial 一併丟掉，算力讓給 final
+                s.partial_slot = None
+                s.asr_cv.notify_all()
             msg = "延遲偏高，已暫停即時字"
         elif level > 0:
             msg = "延遲偏高，已減少即時字"

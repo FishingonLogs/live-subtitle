@@ -754,3 +754,116 @@ def test_status_names_partial_model_when_separate():
     assert wait_for(lambda: p.state == PipelineState.RUNNING)
     assert wait_for(lambda: rec.statuses and rec.statuses[-1].asr_model == "small＋即時 base")
     p.stop(wait=True)
+
+
+# ---- LatencyGuard 整合 ----------------------------------------------------
+def _guard_env(profile="nvidia-mid"):
+    from livesub.core.pipeline import _Session
+
+    p, *_ = make(SPEECH, profile=profile)
+    s = _Session(1, time.monotonic)
+    s.profile = profiles.get(profile)
+    s.asr = FakeASR()
+    p._cur = s
+    return p, s
+
+
+def _final(p, s, utt, latency, text="好"):
+    from livesub.core.pipeline import _AsrDone
+
+    ev = _AsrDone("final", utt, AsrResult(text, "zh", -0.2, 0.01, 0.1), 1.0, time.monotonic() - latency, True)
+    p._on_asr(s, ev)
+
+
+def _drain(p, s):
+    while not s.events.empty():
+        p._handle(s, s.events.get_nowait())
+
+
+def _pause(p, s, start=1):
+    for i in range(30):
+        _final(p, s, start + i, 3.0)
+    assert s.guard.paused
+
+
+def test_guard_pause_clears_queued_partial_shared_engine():
+    from livesub.core.pipeline import _Req
+
+    p, s = _guard_env()
+    s.partial_slot = _Req("partial", 99, np.zeros(SR, np.float32), 1.0, 0.0)
+    _pause(p, s)
+    assert s.partial_slot is None
+
+
+def test_guard_pause_clears_queued_partial_separate_engine():
+    from livesub.core.pipeline import _Req
+
+    p, s = _guard_env("intel-gpu")
+    s.profile = DUAL
+    s.asr_partial = FakeASR()
+    s.partial_slot = _Req("partial", 99, np.zeros(SR, np.float32), 1.0, 0.0)
+    _pause(p, s)
+    assert s.partial_slot is None
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_worker_discards_partial_taken_while_paused(shared):
+    from livesub.core.pipeline import _Req
+
+    p, s = _guard_env()
+    s.asr_partial = None if shared else FakeASR()
+    _pause(p, s)
+    s.partial_slot = _Req("partial", 99, np.zeros(SR, np.float32), 1.0, 0.0)
+    th = threading.Thread(target=p._asr_loop if shared else p._partial_loop, args=(s,), daemon=True)
+    th.start()
+    assert wait_for(lambda: s.partial_slot is None)
+    time.sleep(0.1)
+    s.stop.set()
+    with s.asr_cv:
+        s.asr_cv.notify_all()
+    th.join(2)
+    assert s.asr.calls == [] and s.stats["partials"] == 0
+
+
+def test_guard_not_called_when_partials_off_keeps_failure_message():
+    p, s = _guard_env("intel-gpu")
+    s.profile = DUAL
+    s.partials_off = True
+    for i in range(30):
+        _final(p, s, i + 1, 3.0)
+    assert s.guard.level == 0
+    assert not [e for e in list(s.events.queue) if isinstance(e, tuple)]
+
+
+def test_shared_engine_partial_interval_follows_guard_level(monkeypatch):
+    from livesub.core import pipeline as pl
+    from livesub.core.segmenter import SegmenterConfig
+
+    seen = []
+
+    class Spy(pl.Segmenter):
+        def feed(self, frames, probs):
+            seen.append(self.cfg.partial_interval_s)
+            return super().feed(frames, probs)
+
+    monkeypatch.setattr(pl, "Segmenter", Spy)
+    p, s = _guard_env()
+    s.partial_cost = 0.5
+    for i in range(10):
+        _final(p, s, i + 1, 3.0)
+    assert s.guard.level == 1
+    src = FakeSource([(0.5, True)])
+    threading.Timer(0.5, s.stop.set).start()
+    p._capture_loop(s, src, FakeVAD(), SegmenterConfig(partial_interval_s=0.4))
+    assert seen and set(seen) == {max(0.4 * 2, 1.3 * 0.5)}
+
+
+def test_guard_recovers_after_pause_and_clears_message():
+    p, s = _guard_env()
+    _pause(p, s)
+    _drain(p, s)
+    assert "暫停" in p._message
+    for i in range(60):
+        _final(p, s, 100 + i, 0.1)
+    _drain(p, s)
+    assert s.guard.level == 0 and p._message == ""

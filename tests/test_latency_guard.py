@@ -79,3 +79,31 @@ def test_mixed_languages_do_not_share_window():
         g.add("zh", SLOW)
         g.add("en", FAST)
     assert g.multiplier == 1.0  # 各只有 5 段（zh 5 段、en 5 段），都不足 10
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_stale_language_resets_and_overall_drops():
+    clk = FakeClock()
+    g = LatencyGuard(clock=clk)
+    feed(g, "zh", [SLOW] * 10)
+    assert g.level == 1
+    clk.t = 61.0
+    assert g.add("en", FAST) == 0
+    assert g.level == 0 and g.multiplier == 1.0
+
+
+def test_language_not_reset_within_60s():
+    clk = FakeClock()
+    g = LatencyGuard(clock=clk)
+    feed(g, "zh", [SLOW] * 10)
+    clk.t = 59.0
+    for _ in range(400):
+        assert g.add("en", FAST) is None
+    assert g.level == 1
