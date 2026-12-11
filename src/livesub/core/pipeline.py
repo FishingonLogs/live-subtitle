@@ -34,6 +34,7 @@ from . import textproc
 from .asr import ZH_PROMPT, AsrResult
 from .audio import AudioSource, MicSource
 from .captions import EMPTY_SNAPSHOT, BoardSnapshot, CaptionBoard
+from .latency_guard import PAUSED, LatencyGuard
 from .segmenter import SegEvent, Segmenter, SegmenterConfig
 from .status import PipelineState, PipelineStatus
 from .vad import Framer, SileroVAD
@@ -108,6 +109,7 @@ class _Session:
         self.mt_latencies: deque[float] = deque(maxlen=20)
         self.partial_latencies: deque[float] = deque(maxlen=20)
         self.partial_cost = 0.0  # partial 推論耗時的指數平均
+        self.guard = LatencyGuard()
         self.prompt_ctx = ""
         self.prompt_lang: str | None = None
         self.last_final_t = 0.0
@@ -439,9 +441,11 @@ class Pipeline:
                 if len(frames) == 0:
                     continue
                 probs = vad.probs(frames)
-                if base_interval > 0 and s.asr_partial is None:
-                    # 與 final 共用引擎：partial 間隔不得短於近期推論耗時的 1.3 倍，免得擋住 final
-                    seg.cfg.partial_interval_s = max(base_interval, 1.3 * s.partial_cost)
+                if base_interval > 0:
+                    # 延遲偏高時間隔放大（LatencyGuard）；與 final 共用引擎時，間隔還不得短於近期推論耗時的
+                    # 1.3 倍，免得擋住 final，兩者取較大者
+                    seg.cfg.partial_interval_s = max(base_interval * s.guard.multiplier,
+                                                     1.3 * s.partial_cost if s.asr_partial is None else 0.0)
                 for ev in seg.feed(frames, probs):
                     self._submit(s, ev)
             for ev in seg.flush():
@@ -456,7 +460,7 @@ class Pipeline:
             self._end_utts(s, [ev.utt_id])
             s.events.put(_Cancel(ev.utt_id))
             return
-        if ev.kind == "partial" and s.partials_off:
+        if ev.kind == "partial" and (s.partials_off or s.guard.paused):
             return
         req = _Req(ev.kind, ev.utt_id, ev.audio, ev.voiced_ratio, now, ev.forced)
         with s.asr_cv:
@@ -724,8 +728,25 @@ class Pipeline:
         s.latencies.append(self._clock() - ev.emitted_at + silence)
         log.info("final #%d [%s%s] %.2fs asr=%.2fs：%s", ev.utt_id, lang, "/切段" if ev.forced else "",
                  s.latencies[-1], r.seconds, text)
+        if s.profile is not None and s.profile.partial_interval_s > 0:
+            self._guard_latency(s, lang, s.latencies[-1])
         self._remember_context(s, text, lang)
         self._queue_translation(s, line.id, text, lang)
+
+    def _guard_latency(self, s: _Session, lang: str, latency: float) -> None:
+        level = s.guard.add(lang, latency)
+        if level is None:
+            return
+        log.info("final 延遲（%s）%s：partial 降載等級 %d", lang, "偏高" if level >= 1 else "恢復", level)
+        if level >= PAUSED:
+            msg = "延遲偏高，已暫停即時字"
+        elif level > 0:
+            msg = "延遲偏高，已減少即時字"
+        elif self._message.startswith("延遲"):
+            msg = ""
+        else:
+            return
+        s.events.put(("message", msg))
 
     def _remember_context(self, s: _Session, text: str, lang: str) -> None:
         s.prompt_ctx = (s.prompt_ctx + " " + text).strip()[-PROMPT_MAX_CHARS:] \
