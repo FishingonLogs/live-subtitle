@@ -285,3 +285,118 @@ def test_main_prints_slow_warning_in_summary(monkeypatch, tmp_path, capsys):
         monkeypatch.setenv(k, str(tmp_path))
     setup_cli.main(["--no-shortcut"])
     assert "插電" in capsys.readouterr().out
+
+
+def test_shared_wait_uses_same_5s_audio_as_final(monkeypatch):
+    lens = []
+
+    class Spy(SeqEng):
+        def transcribe(self, audio, language=None, prompt=None, final=True):
+            lens.append((final, len(audio)))
+            return super().transcribe(audio, language, prompt, final)
+
+    eng = Spy([0.5], [0.3])
+    monkeypatch.setattr("livesub.core.asr.build_asr", lambda p: eng)
+    setup_cli.probe(profiles.get("intel-gpu-lite"), AUDIO, setup_cli.BENCH_TEXT)
+    assert lens[-2:] == [(False, len(AUDIO))] * 2
+
+
+def test_budget_uses_unrounded_medians(monkeypatch, capsys):
+    from livesub import hardware
+    hw = hardware.HardwareInfo(os="windows", arch="x86_64", cpu_name="x", physical_cores=8, logical_cores=16,
+                               ram_gb=16.0, gpus=[hardware.GPUInfo("intel", "Arc", 0)])
+
+    def fake_probe(p, audio, expected):
+        # 顯示值 0.50 + 0.50 = 1.0 剛好合格，但原始值 0.504 + 0.504 > 1.0
+        return {"ok": True, "text": "ok", "decode_5s": 0.5, "shared_wait_s": 0.5, "similarity": 1.0,
+                "raw": {"decode_5s": 0.504, "shared_wait_s": 0.504}}
+
+    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, None))
+    monkeypatch.setattr(setup_cli, "ensure_models", lambda p: None)
+    monkeypatch.setattr(setup_cli, "probe", fake_probe)
+    monkeypatch.setattr(profiles, "probe_openvino_gpu", lambda: True)
+    p, log = setup_cli.choose(hw, None, False)
+    assert p.name == "intel-gpu-lite" and log[-1]["slow_warning"] is True
+
+
+def _forced_lite(monkeypatch, skip):
+    from livesub import hardware
+    hw = hardware.HardwareInfo(os="windows", arch="x86_64", cpu_name="x", physical_cores=8, logical_cores=16,
+                               ram_gb=16.0, gpus=[hardware.GPUInfo("intel", "Arc", 0)])
+    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, None))
+    monkeypatch.setattr(setup_cli, "ensure_models", lambda p: None)
+    monkeypatch.setattr(setup_cli, "probe", lambda p, a, e: {
+        "ok": True, "text": "ok", "decode_5s": 0.9, "shared_wait_s": 0.5, "similarity": 1.0})
+    return setup_cli.choose(hw, "intel-gpu-lite", skip)
+
+
+def test_forced_lite_slow_prints_warning_but_is_kept(monkeypatch, capsys):
+    p, _ = _forced_lite(monkeypatch, False)
+    assert p.name == "intel-gpu-lite" and "插電" in capsys.readouterr().out
+
+
+def test_forced_lite_skip_bench_no_warning(monkeypatch, capsys):
+    p, _ = _forced_lite(monkeypatch, True)
+    assert p.name == "intel-gpu-lite" and "插電" not in capsys.readouterr().out
+
+
+def _slow_chain(monkeypatch, hw, slow_prefixes):
+    probed = []
+
+    def fake_probe(p, audio, expected):
+        probed.append(p.name)
+        slow = p.name.startswith(slow_prefixes)
+        return {"ok": True, "text": "ok", "decode_5s": 99.0 if slow else 0.1, "similarity": 1.0}
+
+    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, None))
+    monkeypatch.setattr(setup_cli, "ensure_models", lambda p: None)
+    monkeypatch.setattr(setup_cli, "probe", fake_probe)
+    monkeypatch.setattr(setup_cli, "cuda_ready", lambda: True)
+    monkeypatch.setattr(profiles, "probe_openvino_gpu", lambda: True)
+    p, log = setup_cli.choose(hw, None, False)
+    return p.name, log, probed
+
+
+def test_nvidia_levels_slow_with_correct_output_keep_downgrading(monkeypatch):
+    from livesub import hardware
+    hw = hardware.HardwareInfo(os="windows", arch="x86_64", cpu_name="x", physical_cores=8, logical_cores=16,
+                               ram_gb=32.0, gpus=[hardware.GPUInfo("nvidia", "RTX 4090", 24000)])
+    name, log, probed = _slow_chain(monkeypatch, hw, ("nvidia",))
+    assert not name.startswith("nvidia") and probed[0].startswith("nvidia")
+    assert not any(r.get("slow_warning") for r in log)
+
+
+def test_cpu_high_slow_with_correct_output_downgrades_to_cpu_low(monkeypatch):
+    from livesub import hardware
+    hw = hardware.HardwareInfo(os="windows", arch="x86_64", cpu_name="x", physical_cores=8, logical_cores=16,
+                               ram_gb=16.0)
+    name, log, probed = _slow_chain(monkeypatch, hw, ("cpu-high",))
+    assert name == "cpu-low" and probed == ["cpu-high", "cpu-low"]
+    assert not any(r.get("slow_warning") for r in log)
+
+
+def _rerun_setup(monkeypatch, tmp_path, old_profile, new_profile, override="", args=()):
+    from livesub import config
+    for k in ("LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "HOME"):
+        monkeypatch.setenv(k, str(tmp_path))
+    s = config.Settings()
+    s.runtime.profile = old_profile
+    s.runtime.profile_override = override
+    config.save(s)
+    _stub_choose(monkeypatch, new_profile)
+    setup_cli.main(["--no-shortcut", *args])
+    return config.load().runtime
+
+
+def test_rerun_setup_migrating_old_intel_gpu_prints_notice_and_marks_shown(monkeypatch, tmp_path, capsys):
+    r = _rerun_setup(monkeypatch, tmp_path, "intel-gpu", "intel-gpu-lite")
+    assert profiles.LITE_MIGRATION_NOTICE in capsys.readouterr().out
+    assert r.profile == "intel-gpu-lite" and r.lite_migration_notice_shown is True
+
+
+@pytest.mark.parametrize("old,override,args", [("cpu-high", "", ()), ("intel-gpu", "intel-gpu", ()),
+                                               ("intel-gpu", "", ("--profile", "intel-gpu-lite"))])
+def test_rerun_setup_other_cases_no_notice(monkeypatch, tmp_path, capsys, old, override, args):
+    r = _rerun_setup(monkeypatch, tmp_path, old, "intel-gpu-lite", override, args)
+    assert profiles.LITE_MIGRATION_NOTICE not in capsys.readouterr().out
+    assert r.lite_migration_notice_shown is False

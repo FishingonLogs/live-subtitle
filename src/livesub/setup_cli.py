@@ -161,6 +161,7 @@ def probe(p: Profile, audio: np.ndarray, expected: str | None) -> dict:
         res["partial_text"] = ptext
         res["partial_similarity"] = _similarity(ptext, expected)
 
+    raw: dict[str, float] = {}  # 未四捨五入的中位數，供 choose 與預算比較
     partial_times: list[float] = []
     partial_errors: list[BaseException] = []
     started, done = threading.Event(), threading.Event()
@@ -183,8 +184,10 @@ def probe(p: Profile, audio: np.ndarray, expected: str | None) -> dict:
         runs = [eng.transcribe(audio, language="zh", final=True) for _ in range(3)]
         if p.partial_interval_s > 0 and not p.partial_model and p.asr_backend == "openvino":
             # 共用引擎：final 到的時候可能剛好有一次 partial 在跑，最壞要多等一次
-            res["shared_wait_s"] = round(float(np.median(
-                [eng.transcribe(audio[:16000 * 2], language="zh", final=False).seconds for _ in range(2)])), 2)
+            wait_raw = float(np.median(
+                [eng.transcribe(audio, language="zh", final=False).seconds for _ in range(2)]))
+            res["shared_wait_s"] = round(wait_raw, 2)
+            raw["shared_wait_s"] = wait_raw
     except Exception as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
     finally:
@@ -199,9 +202,11 @@ def probe(p: Profile, audio: np.ndarray, expected: str | None) -> dict:
             return {"ok": False, "error": f"即時辨識模型 {p.partial_model}（並行時）：{type(e).__name__}: {e}"}
         if not partial_times:
             return {"ok": False, "error": f"即時辨識模型 {p.partial_model}：沒有量到任何推論"}
-        res["partial_s"] = round(float(np.median(partial_times)), 2)
-    res.update(decode_5s=round(float(np.median([r.seconds for r in runs])), 2), text=runs[-1].text,
-               similarity=_similarity(runs[-1].text, expected))
+        raw["partial_s"] = float(np.median(partial_times))
+        res["partial_s"] = round(raw["partial_s"], 2)
+    raw["decode_5s"] = float(np.median([r.seconds for r in runs]))
+    res.update(decode_5s=round(raw["decode_5s"], 2), text=runs[-1].text,
+               similarity=_similarity(runs[-1].text, expected), raw=raw)
     return res
 
 
@@ -243,10 +248,14 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
         if not r["ok"]:
             say(f"  失敗：{r['error']}")
         else:
-            wait = r.get("shared_wait_s", 0)
+            raw = r.get("raw", {})
+            decode = raw.get("decode_5s", r["decode_5s"])
+            wait = raw.get("shared_wait_s", r.get("shared_wait_s", 0))
+            pcost = raw.get("partial_s", r.get("partial_s", 0))
+            within = decode + wait <= DECODE_BUDGET[p.name] and pcost <= PARTIAL_BUDGET
             say(f"  5 秒音訊解碼 {r['decode_5s']} 秒（上限 {DECODE_BUDGET[p.name]}），輸出：{r['text'][:40]}")
             if "shared_wait_s" in r:
-                say(f"  共用引擎最壞多等一次即時辨識 {wait} 秒，合計 {round(r['decode_5s'] + wait, 2)} 秒")
+                say(f"  共用引擎最壞多等一次即時辨識 {wait} 秒，合計 {round(decode + wait, 2)} 秒")
             if "partial_s" in r:
                 say(f"  即時辨識 {r['partial_s']} 秒／次（上限 {PARTIAL_BUDGET}），輸出：{r['partial_text'][:40]}")
             sim, psim = r.get("similarity"), r.get("partial_similarity")
@@ -255,11 +264,10 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
                 say(f"  辨識結果不正確（相似度 {sim}），降一級")
             elif p.partial_model and ((psim is not None and psim < MIN_SIMILARITY) or not r["partial_text"].strip()):
                 say(f"  即時辨識結果不正確（相似度 {psim}），降一級")
-            elif skip_bench or forced or (r["decode_5s"] + wait <= DECODE_BUDGET[p.name]
-                                          and r.get("partial_s", 0) <= PARTIAL_BUDGET):
+            elif skip_bench or within or (forced and p.name != "intel-gpu-lite"):
                 return p, log
             elif p.name == "intel-gpu-lite":
-                # 輸出正確、只是偏慢：再退只會退到 CPU（更慢），所以保留並警告
+                # 輸出正確、只是偏慢：再退只會退到 CPU（更慢），所以保留並警告（手動指定時也一樣）
                 r["slow_warning"] = True
                 say(f"  {SLOW_LITE_WARNING}")
                 return p, log
@@ -332,6 +340,10 @@ def main(argv: list[str] | None = None) -> int:
     say(f"翻譯測試：{mt}")
 
     s = config.load()
+    if (s.runtime.profile == "intel-gpu" and not s.runtime.profile_override and not args.profile
+            and p.name == "intel-gpu-lite"):
+        say(profiles.LITE_MIGRATION_NOTICE)  # 舊使用者重跑安裝被改成 lite：這裡就說明，執行期不必再提示
+        s.runtime.lite_migration_notice_shown = True
     s.runtime.profile = p.name
     if args.profile:  # 手動指定記成 override，執行期的自動遷移（intel-gpu → lite）不會動到它
         s.runtime.profile_override = p.name
