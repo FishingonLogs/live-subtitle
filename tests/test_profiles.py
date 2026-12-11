@@ -152,3 +152,15 @@ def test_mark_save_failure_is_swallowed_and_flag_unset(tmp_path, monkeypatch, ca
     assert profiles.mark_migration_notice_shown(path) is False
     assert config.load(path).runtime.lite_migration_notice_shown is False
     assert "下次啟動會再提示" in caplog.text
+
+
+def test_mark_corrupt_config_swallowed(tmp_path, monkeypatch, caplog):
+    s, path = _migration_settings(tmp_path, monkeypatch)
+
+    def boom(*a, **k):
+        raise ValueError("bad toml")
+
+    from livesub import config
+    monkeypatch.setattr(config, "load", boom)
+    assert profiles.mark_migration_notice_shown(path) is False
+    assert "下次啟動會再提示" in caplog.text

@@ -76,9 +76,69 @@ def test_notice_flag_saved_only_after_shown_and_message_kept_after_start(qtbot, 
         assert calls == [1]
         a._on_status(PipelineStatus(state=PipelineState.LOADING))  # --start 立刻開始
         assert a._notice == "遷移提示"
-        a._notice_t -= app_mod.NOTICE_MIN_S + 1
+        a._on_status(PipelineStatus(state=PipelineState.RUNNING))
+        assert a._notice == "遷移提示"  # 剛進入 RUNNING，還不到 8 秒
+        a._notice_run_t -= app_mod.NOTICE_MIN_S + 1
         a._on_status(PipelineStatus(state=PipelineState.RUNNING))
         assert a._notice == ""
+    finally:
+        a.pipeline.stop(wait=True)
+        a.overlay.close()
+        a.panel.hide()
+        if a.tray:
+            a.tray.hide()
+
+
+def test_notice_hold_counts_from_first_running_not_from_show(qtbot, tmp_path, monkeypatch):
+    from livesub.ui import app as app_mod
+
+    monkeypatch.setattr(app_mod, "list_input_devices", lambda: [])
+    a = _notice_app(app_mod, tmp_path, [])
+    a.hotkeys.unregister()
+    try:
+        a.show()
+        a._notice_t -= app_mod.NOTICE_MIN_S + 100  # 面板顯示很久之後才按開始
+        a._on_status(PipelineStatus(state=PipelineState.LOADING))
+        assert a._notice == "遷移提示"
+        a._on_status(PipelineStatus(state=PipelineState.RUNNING))
+        assert a._notice == "遷移提示"
+        a._on_status(PipelineStatus(state=PipelineState.FAILED, message="真的錯誤"))
+        assert a._status.message == "真的錯誤"
+    finally:
+        a.pipeline.stop(wait=True)
+        a.overlay.close()
+        a.panel.hide()
+        if a.tray:
+            a.tray.hide()
+
+
+def test_settings_change_after_mark_keeps_flag_true_on_disk(qtbot, tmp_path, monkeypatch):
+    import copy
+
+    from livesub import config
+    from livesub.ui import app as app_mod
+
+    monkeypatch.setattr(app_mod, "list_input_devices", lambda: [])
+    path = tmp_path / "config.toml"
+    s0 = Settings()
+    s0.runtime.profile = "intel-gpu"
+    config.save(s0, path)
+    a = app_mod.LiveSubApp(
+        app_mod.QApplication.instance(), copy.deepcopy(s0), profiles.get("intel-gpu-lite"), path,
+        pipeline_kwargs=dict(source_factory=lambda _s: FakeSource([(0.5, False)]),
+                             asr_factory=lambda _p: FakeASR(), mt_factory=lambda _p, _s: FakeMT(),
+                             vad_factory=FakeVAD, require_models=False),
+        notice="遷移提示", on_notice_shown=lambda: profiles.mark_migration_notice_shown(path))
+    a.hotkeys.unregister()
+    try:
+        a.show()
+        assert config.load(path).runtime.lite_migration_notice_shown is True
+        s = copy.deepcopy(s0)  # 面板手上的舊副本，旗標仍是 False
+        s.display.font_size = 40
+        a._on_settings(s)
+        a._save()
+        r = config.load(path)
+        assert r.display.font_size == 40 and r.runtime.lite_migration_notice_shown is True
     finally:
         a.pipeline.stop(wait=True)
         a.overlay.close()

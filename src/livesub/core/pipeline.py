@@ -465,6 +465,8 @@ class Pipeline:
         req = _Req(ev.kind, ev.utt_id, ev.audio, ev.voiced_ratio, now, ev.forced)
         with s.asr_cv:
             if ev.kind == "partial":
+                if s.guard.paused:  # 鎖外檢查後才暫停並清槽：不能再把舊 partial 塞回去
+                    return
                 if s.partial_slot is not None:
                     s.stats["dropped_partials"] += 1
                 s.partial_slot = req

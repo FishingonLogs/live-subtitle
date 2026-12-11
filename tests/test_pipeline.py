@@ -823,6 +823,8 @@ def test_worker_discards_partial_taken_while_paused(shared):
         s.asr_cv.notify_all()
     th.join(2)
     assert s.asr.calls == [] and s.stats["partials"] == 0
+    if not shared:
+        assert s.asr_partial.calls == []
 
 
 def test_guard_not_called_when_partials_off_keeps_failure_message():
@@ -867,3 +869,25 @@ def test_guard_recovers_after_pause_and_clears_message():
         _final(p, s, 100 + i, 0.1)
     _drain(p, s)
     assert s.guard.level == 0 and p._message == ""
+
+
+def test_submit_rechecks_pause_inside_lock():
+    from livesub.core.segmenter import SegEvent
+
+    p, s = _guard_env()
+    ev = SegEvent("partial", 5, np.zeros(SR, np.float32))
+    calls = {"n": 0}
+
+    class Flip:
+        def __getattr__(self, k):
+            return getattr(s_guard, k)
+
+        @property
+        def paused(self):
+            calls["n"] += 1
+            return calls["n"] >= 2  # 鎖外檢查時還沒暫停，進鎖後才暫停
+
+    s_guard = s.guard
+    s.guard = Flip()
+    p._submit(s, ev)
+    assert s.partial_slot is None

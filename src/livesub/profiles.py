@@ -144,7 +144,7 @@ def mark_migration_notice_shown(config_path=None) -> bool:
         s.runtime.lite_migration_notice_shown = True
         config.save(s, config_path)
         return True
-    except OSError as e:
+    except Exception as e:
         logging.getLogger(__name__).warning("遷移提示旗標存檔失敗，下次啟動會再提示：%s", e)
         return False
 

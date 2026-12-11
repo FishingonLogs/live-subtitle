@@ -46,6 +46,8 @@ class LiveSubApp(QObject):
                                       cpu_only=profile.is_cpu_only, message=notice)
         self._notice = notice  # 一次性提示：顯示在面板（至少 NOTICE_MIN_S 秒且開始收音後才清），有系統匣時另跳一次通知
         self._notice_t = 0.0
+        self._notice_run_t: float | None = None  # 首次進入 RUNNING 的時間，保留 NOTICE_MIN_S 從這裡起算
+        self._notice_marked = False
         self._on_notice_shown = on_notice_shown if notice else None
         self._restart_pending = False
         self._quitting = False
@@ -104,7 +106,9 @@ class LiveSubApp(QObject):
             self._notice_t = time.monotonic()
             if self._on_notice_shown is not None:  # 提示已經顯示（托盤通知或面板訊息）才記下
                 cb, self._on_notice_shown = self._on_notice_shown, None
-                cb()
+                if cb():
+                    self._notice_marked = True
+                    self.settings.runtime.lite_migration_notice_shown = True
 
     def toggle_panel(self) -> None:
         if self.panel.isVisible():
@@ -119,7 +123,9 @@ class LiveSubApp(QObject):
         self.overlay.show_snapshot(snap)
 
     def _on_status(self, st: PipelineStatus) -> None:
-        if st.state != PipelineState.IDLE and time.monotonic() - self._notice_t >= NOTICE_MIN_S:
+        if st.state == PipelineState.RUNNING and self._notice_run_t is None:
+            self._notice_run_t = time.monotonic()
+        if self._notice_run_t is not None and time.monotonic() - self._notice_run_t >= NOTICE_MIN_S:
             self._notice = ""
         elif self._notice and not st.message:
             st = replace(st, message=self._notice)
@@ -175,6 +181,8 @@ class LiveSubApp(QObject):
     def _on_settings(self, s: Settings) -> None:
         device_changed = s.audio.device != self.settings.audio.device
         self.settings = copy.deepcopy(s)
+        if self._notice_marked:  # 面板手上的副本不知道旗標已寫入，別把 False 寫回去
+            self.settings.runtime.lite_migration_notice_shown = True
         self.overlay.apply_settings(s.display)
         self.overlay.set_block_count(2 if s.display.mode == "bilingual" else 1)
         self.pipeline.update_settings(s)
