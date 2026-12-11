@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -31,14 +32,16 @@ class _Bridge(QObject):
 
 class LiveSubApp(QObject):
     def __init__(self, qapp: QApplication, settings: Settings, profile: profiles.Profile,
-                 config_path: Path | None = None, source_file: str | None = None, pipeline_kwargs=None):
+                 config_path: Path | None = None, source_file: str | None = None, pipeline_kwargs=None,
+                 notice: str = ""):
         super().__init__()
         self.qapp = qapp
         self.settings = settings
         self.config_path = config_path
         self.source_file = source_file
         self._status = PipelineStatus(profile=profile.name, profile_label=profile.label,
-                                      cpu_only=profile.is_cpu_only)
+                                      cpu_only=profile.is_cpu_only, message=notice)
+        self._notice = notice  # 一次性提示：開始收音前顯示在面板，並跳一次托盤通知
         self._restart_pending = False
         self._quitting = False
 
@@ -90,6 +93,8 @@ class LiveSubApp(QObject):
         self.panel.show()
         if self.tray is not None:
             self.tray.show()
+            if self._notice:
+                self.tray.showMessage("即時字幕", self._notice)
 
     def toggle_panel(self) -> None:
         if self.panel.isVisible():
@@ -104,6 +109,10 @@ class LiveSubApp(QObject):
         self.overlay.show_snapshot(snap)
 
     def _on_status(self, st: PipelineStatus) -> None:
+        if st.state != PipelineState.IDLE:
+            self._notice = ""
+        elif self._notice and not st.message:
+            st = replace(st, message=self._notice)
         self._status = st
         self.panel.set_status(st)
         if self.tray is not None:

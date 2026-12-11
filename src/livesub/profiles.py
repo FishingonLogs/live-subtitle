@@ -11,6 +11,10 @@ CPU_ONLY_NOTICE = ("目前以 CPU 執行辨識，字幕會延遲數秒。NVIDIA 
                    "請確認驅動後重新執行安裝程式；AMD 內顯目前不支援加速。")
 
 
+LITE_MIGRATION_NOTICE = ("為了字幕速度，這台電腦已改用 Whisper base 辨識，錯字率會比 small 高。"
+                         "要切回 small，請執行 livesub-setup --profile intel-gpu。")
+
+
 @dataclass(frozen=True)
 class Profile:
     name: str
@@ -114,6 +118,23 @@ def probe_openvino_gpu() -> bool | None:
         return False
 
 
+def lite_migration_pending(runtime, cli_profile: str | None = None) -> bool:
+    """設定檔裡是自動選到的 intel-gpu（非手動指定）：執行時會改用 intel-gpu-lite。"""
+    return runtime.profile == "intel-gpu" and not cli_profile and not runtime.profile_override
+
+
+def take_migration_notice(settings, cli_profile: str | None = None, config_path=None) -> str:
+    """發生遷移且還沒提示過：回傳提示文字並記下已提示（存檔）。其餘情況回傳空字串。"""
+    from . import config
+
+    r = settings.runtime
+    if not lite_migration_pending(r, cli_profile) or r.lite_migration_notice_shown:
+        return ""
+    r.lite_migration_notice_shown = True
+    config.save(settings, config_path)
+    return LITE_MIGRATION_NOTICE
+
+
 def resolve(runtime, cli_profile: str | None = None) -> Profile:
     """決定這次執行用哪個等級：命令列 > 手動指定 > setup 結果 > 現場偵測。"""
     import os
@@ -121,7 +142,7 @@ def resolve(runtime, cli_profile: str | None = None) -> Profile:
     from . import hardware
 
     name = cli_profile or runtime.profile_override or runtime.profile
-    if name == "intel-gpu" and not cli_profile and not runtime.profile_override:
+    if lite_migration_pending(runtime, cli_profile):
         name = "intel-gpu-lite"  # 12/10 前安裝自動選的 small 等級實測超標；手動指定的不動
     if name:
         p = get(name)

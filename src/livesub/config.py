@@ -54,6 +54,7 @@ class RuntimeSettings:
     profile: str = ""  # livesub-setup 選定的等級；空 = 執行時自動偵測
     profile_override: str = ""  # 使用者手動指定（優先於 profile）
     cpu_threads: int = 0  # setup 依實體核心數寫入；0 = 自動
+    lite_migration_notice_shown: bool = False  # 自動選到的 intel-gpu 改用 lite 的一次性提示是否已顯示
     translator: str = "ct2"
     ollama_model: str = "gemma3:4b"
     ollama_url: str = "http://127.0.0.1:11434"

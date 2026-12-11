@@ -94,3 +94,34 @@ def test_resolve_migrates_auto_selected_intel_gpu_to_lite():
 def test_manual_intel_gpu_has_no_partial():
     p = profiles.get("intel-gpu")
     assert p.partial_interval_s == 0.0 and p.partial_model == ""
+
+
+def _migration_settings(tmp_path, monkeypatch, **kw):
+    from livesub import config
+    for k in ("LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "HOME"):
+        monkeypatch.setenv(k, str(tmp_path))
+    s = config.Settings()
+    s.runtime.profile = "intel-gpu"
+    for k, v in kw.items():
+        setattr(s.runtime, k, v)
+    return s, tmp_path / "c.toml"
+
+
+def test_migration_notice_shown_once_and_saved(tmp_path, monkeypatch):
+    from livesub import config
+    s, path = _migration_settings(tmp_path, monkeypatch)
+    n = profiles.take_migration_notice(s, None, path)
+    assert "livesub-setup --profile intel-gpu" in n and "base" in n
+    assert config.load(path).runtime.lite_migration_notice_shown is True
+    assert profiles.take_migration_notice(config.load(path), None, path) == ""
+    assert profiles.resolve(config.load(path).runtime).name == "intel-gpu-lite"  # 之後仍照樣遷移，只是不再提示
+
+
+def test_migration_notice_not_for_manual_or_other_profiles(tmp_path, monkeypatch):
+    s, path = _migration_settings(tmp_path, monkeypatch, profile_override="intel-gpu")
+    assert profiles.take_migration_notice(s, None, path) == ""
+    s, path = _migration_settings(tmp_path, monkeypatch)
+    assert profiles.take_migration_notice(s, "intel-gpu", path) == ""
+    s, path = _migration_settings(tmp_path, monkeypatch)
+    s.runtime.profile = "intel-gpu-lite"
+    assert profiles.take_migration_notice(s, None, path) == "" and not path.exists()
