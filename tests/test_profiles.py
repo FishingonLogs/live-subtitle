@@ -89,3 +89,8 @@ def test_resolve_migrates_auto_selected_intel_gpu_to_lite():
     assert profiles.resolve(R(profile="intel-gpu", profile_override="", cpu_threads=4)).name == "intel-gpu-lite"
     assert profiles.resolve(R(profile="", profile_override="intel-gpu", cpu_threads=4)).name == "intel-gpu"
     assert profiles.resolve(R(profile="intel-gpu", profile_override="", cpu_threads=4), "intel-gpu").name == "intel-gpu"
+
+
+def test_manual_intel_gpu_has_no_partial():
+    p = profiles.get("intel-gpu")
+    assert p.partial_interval_s == 0.0 and p.partial_model == ""

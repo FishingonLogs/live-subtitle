@@ -49,11 +49,11 @@ PROFILES: dict[str, Profile] = {p.name: p for p in [
     Profile("nvidia-low", "NVIDIA 入門（VRAM < 4GB）", "faster-whisper", "whisper-small", "cuda", "int8_float16",
             beam_final=3, partial_interval_s=0.3, mt_device="cpu", mt_compute_type="int8",
             fallback="intel-gpu-lite", extra="cuda"),
-    # 內顯 small：只供 --profile 手動指定。12/10 實測（UHD 770／Arc）small 不開即時出字 p90 已在 1.5 秒邊緣，
-    # 加上 base 即時出字搶同一顆 GPU 後 2.2–2.9 秒，故不自動選用
-    Profile("intel-gpu", "Intel 內顯（OpenVINO）", "openvino", "ov-whisper-small", "GPU", "",
-            beam_final=1, partial_interval_s=0.2, mt_device="cpu", mt_compute_type="int8",
-            fallback="intel-gpu-lite", extra="intel", partial_model="ov-whisper-base"),
+    # 內顯 small：只供 --profile 手動指定，準確度優先、不保證 1.5 秒。12/10 實測 small 不開即時出字 p90 約 1.5–1.6 秒；
+    # 加上 base 即時出字搶同一顆 GPU 後 2.2–2.9 秒，所以只出定稿、不出即時字
+    Profile("intel-gpu", "Intel 內顯 small（準確度優先，只出定稿、不保證 1.5 秒）", "openvino", "ov-whisper-small", "GPU", "",
+            beam_final=1, partial_interval_s=0.0, mt_device="cpu", mt_compute_type="int8",
+            fallback="intel-gpu-lite", extra="intel"),
     Profile("intel-gpu-lite", "Intel 內顯輕量（OpenVINO）", "openvino", "ov-whisper-base", "GPU", "",
             beam_final=1, partial_interval_s=0.3, mt_device="cpu", mt_compute_type="int8",
             fallback="cpu-high", extra="intel"),

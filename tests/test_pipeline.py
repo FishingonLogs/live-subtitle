@@ -2,6 +2,7 @@
 
 import threading
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -12,7 +13,11 @@ from livesub.core.asr import AsrResult
 from livesub.core.audio import AudioSource
 from livesub.core.pipeline import Pipeline
 from livesub.core.status import PipelineState
+
 from livesub.core.vad import FRAME
+
+# 手動 intel-gpu 已不出即時字；這裡用「定稿 small＋獨立 base partial 引擎」的組合測試雙引擎模式
+DUAL = replace(profiles.get("intel-gpu"), partial_model="ov-whisper-base", partial_interval_s=0.2)
 
 SR = 16000
 
@@ -586,11 +591,11 @@ def _streaming(profile, final_eng, partial_eng=None, source_pattern=BURSTS):
     rec = Recorder()
 
     def factory(prof):
-        if partial_eng is not None and prof.asr_model == profiles.get(profile).partial_model:
+        if partial_eng is not None and profile == "intel-gpu" and prof.asr_model == DUAL.partial_model:
             return partial_eng
         return final_eng
 
-    p = Pipeline(s, profiles.get(profile), rec.snap, rec.status,
+    p = Pipeline(s, DUAL if profile == "intel-gpu" else profiles.get(profile), rec.snap, rec.status,
                  source_factory=lambda _s: FakeSource(source_pattern, 1.0), asr_factory=factory,
                  mt_factory=lambda _p, _s: FakeMT(), vad_factory=FakeVAD, require_models=False)
     final_eng.pipeline = p
@@ -636,13 +641,13 @@ def test_partial_engine_init_failure_falls_back_to_shared_with_message():
     final_eng = TrackingASR()
 
     def factory(prof):
-        if prof.asr_model == profiles.get("intel-gpu").partial_model:
+        if prof.asr_model == DUAL.partial_model:
             raise RuntimeError("GPU 編譯失敗")
         return final_eng
 
     s = Settings()
     rec = Recorder()
-    p = Pipeline(s, profiles.get("intel-gpu"), rec.snap, rec.status,
+    p = Pipeline(s, DUAL, rec.snap, rec.status,
                  source_factory=lambda _s: FakeSource(BURSTS, 1.0), asr_factory=factory,
                  mt_factory=lambda _p, _s: FakeMT(), vad_factory=FakeVAD, require_models=False)
     p.start()
