@@ -64,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
             print(e, file=sys.stderr)
         return 2
 
-    notice = profiles.take_migration_notice(settings, args.profile, args.config)
+    notice = profiles.migration_notice(settings, args.profile)
     if notice:
         logging.getLogger("livesub").info("%s", notice)
     logging.getLogger("livesub").info("啟動：等級 %s（%s），ASR %s，設定 %s", profile.name, profile.label,
@@ -72,7 +72,8 @@ def main(argv: list[str] | None = None) -> int:
     qapp = QApplication(sys.argv[:1])
     qapp.setApplicationName("即時字幕")
     qapp.setQuitOnLastWindowClosed(False)
-    app = LiveSubApp(qapp, settings, profile, args.config, args.source, notice=notice)
+    app = LiveSubApp(qapp, settings, profile, args.config, args.source, notice=notice,
+                     on_notice_shown=lambda: profiles.mark_migration_notice_shown(args.config))
     app.show()
     if args.start or args.source:
         QTimer.singleShot(300, app.start)

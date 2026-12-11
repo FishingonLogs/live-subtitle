@@ -123,16 +123,30 @@ def lite_migration_pending(runtime, cli_profile: str | None = None) -> bool:
     return runtime.profile == "intel-gpu" and not cli_profile and not runtime.profile_override
 
 
-def take_migration_notice(settings, cli_profile: str | None = None, config_path=None) -> str:
-    """發生遷移且還沒提示過：回傳提示文字並記下已提示（存檔）。其餘情況回傳空字串。"""
-    from . import config
-
+def migration_notice(settings, cli_profile: str | None = None) -> str:
+    """發生遷移且還沒提示過：回傳提示文字，否則空字串。不存檔；提示真的送出後再呼叫 mark_migration_notice_shown。"""
     r = settings.runtime
     if not lite_migration_pending(r, cli_profile) or r.lite_migration_notice_shown:
         return ""
-    r.lite_migration_notice_shown = True
-    config.save(settings, config_path)
     return LITE_MIGRATION_NOTICE
+
+
+def mark_migration_notice_shown(config_path=None) -> bool:
+    """只把「已提示」旗標寫進磁碟上的設定檔（不帶入記憶體裡的暫時設定）。失敗只記 log，下次啟動再提示。"""
+    import logging
+
+    from . import config
+
+    try:
+        s = config.load(config_path)
+        if not lite_migration_pending(s.runtime) or s.runtime.lite_migration_notice_shown:
+            return False
+        s.runtime.lite_migration_notice_shown = True
+        config.save(s, config_path)
+        return True
+    except OSError as e:
+        logging.getLogger(__name__).warning("遷移提示旗標存檔失敗，下次啟動會再提示：%s", e)
+        return False
 
 
 def resolve(runtime, cli_profile: str | None = None) -> Profile:

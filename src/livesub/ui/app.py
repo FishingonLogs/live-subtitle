@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -22,6 +23,8 @@ from .tray import TrayIcon
 
 log = logging.getLogger(__name__)
 
+NOTICE_MIN_S = 8.0  # --start 會立刻開始收音；遷移提示至少留這麼久
+
 
 class _Bridge(QObject):
     """把 pipeline 執行緒的 callback 轉成 GUI 執行緒的 queued signal。"""
@@ -33,7 +36,7 @@ class _Bridge(QObject):
 class LiveSubApp(QObject):
     def __init__(self, qapp: QApplication, settings: Settings, profile: profiles.Profile,
                  config_path: Path | None = None, source_file: str | None = None, pipeline_kwargs=None,
-                 notice: str = ""):
+                 notice: str = "", on_notice_shown=None):
         super().__init__()
         self.qapp = qapp
         self.settings = settings
@@ -41,7 +44,9 @@ class LiveSubApp(QObject):
         self.source_file = source_file
         self._status = PipelineStatus(profile=profile.name, profile_label=profile.label,
                                       cpu_only=profile.is_cpu_only, message=notice)
-        self._notice = notice  # 一次性提示：開始收音前顯示在面板，並跳一次托盤通知
+        self._notice = notice  # 一次性提示：顯示在面板（至少 NOTICE_MIN_S 秒且開始收音後才清），有系統匣時另跳一次通知
+        self._notice_t = 0.0
+        self._on_notice_shown = on_notice_shown if notice else None
         self._restart_pending = False
         self._quitting = False
 
@@ -95,6 +100,11 @@ class LiveSubApp(QObject):
             self.tray.show()
             if self._notice:
                 self.tray.showMessage("即時字幕", self._notice)
+        if self._notice:
+            self._notice_t = time.monotonic()
+            if self._on_notice_shown is not None:  # 提示已經顯示（托盤通知或面板訊息）才記下
+                cb, self._on_notice_shown = self._on_notice_shown, None
+                cb()
 
     def toggle_panel(self) -> None:
         if self.panel.isVisible():
@@ -109,7 +119,7 @@ class LiveSubApp(QObject):
         self.overlay.show_snapshot(snap)
 
     def _on_status(self, st: PipelineStatus) -> None:
-        if st.state != PipelineState.IDLE:
+        if st.state != PipelineState.IDLE and time.monotonic() - self._notice_t >= NOTICE_MIN_S:
             self._notice = ""
         elif self._notice and not st.message:
             st = replace(st, message=self._notice)

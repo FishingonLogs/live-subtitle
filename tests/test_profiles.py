@@ -110,18 +110,45 @@ def _migration_settings(tmp_path, monkeypatch, **kw):
 def test_migration_notice_shown_once_and_saved(tmp_path, monkeypatch):
     from livesub import config
     s, path = _migration_settings(tmp_path, monkeypatch)
-    n = profiles.take_migration_notice(s, None, path)
+    config.save(s, path)
+    n = profiles.migration_notice(s, None)
     assert "livesub-setup --profile intel-gpu" in n and "base" in n
+    assert config.load(path).runtime.lite_migration_notice_shown is False  # 提示送出前不存
+    assert profiles.mark_migration_notice_shown(path) is True
     assert config.load(path).runtime.lite_migration_notice_shown is True
-    assert profiles.take_migration_notice(config.load(path), None, path) == ""
+    assert profiles.migration_notice(config.load(path), None) == ""
     assert profiles.resolve(config.load(path).runtime).name == "intel-gpu-lite"  # 之後仍照樣遷移，只是不再提示
 
 
 def test_migration_notice_not_for_manual_or_other_profiles(tmp_path, monkeypatch):
     s, path = _migration_settings(tmp_path, monkeypatch, profile_override="intel-gpu")
-    assert profiles.take_migration_notice(s, None, path) == ""
+    assert profiles.migration_notice(s, None) == ""
     s, path = _migration_settings(tmp_path, monkeypatch)
-    assert profiles.take_migration_notice(s, "intel-gpu", path) == ""
+    assert profiles.migration_notice(s, "intel-gpu") == ""
     s, path = _migration_settings(tmp_path, monkeypatch)
     s.runtime.profile = "intel-gpu-lite"
-    assert profiles.take_migration_notice(s, None, path) == "" and not path.exists()
+    assert profiles.migration_notice(s, None) == "" and not path.exists()
+
+
+def test_mark_only_writes_the_flag_not_in_memory_changes(tmp_path, monkeypatch):
+    from livesub import config
+    s, path = _migration_settings(tmp_path, monkeypatch)
+    config.save(s, path)
+    s.display.mode = "chinese"  # 記憶體裡的暫時值不得被寫進去
+    before = config.load(path).display.mode
+    profiles.mark_migration_notice_shown(path)
+    assert config.load(path).display.mode == before
+
+
+def test_mark_save_failure_is_swallowed_and_flag_unset(tmp_path, monkeypatch, caplog):
+    from livesub import config
+    s, path = _migration_settings(tmp_path, monkeypatch)
+    config.save(s, path)
+
+    def boom(*a, **k):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(config, "save", boom)
+    assert profiles.mark_migration_notice_shown(path) is False
+    assert config.load(path).runtime.lite_migration_notice_shown is False
+    assert "下次啟動會再提示" in caplog.text
