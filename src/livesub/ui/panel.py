@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from livesub.config import Settings
-from livesub.profiles import CPU_ONLY_NOTICE
+from livesub.profiles import cpu_only_notice
 from livesub.core.status import PipelineState, PipelineStatus, STATE_LABELS
 
 from .theme import PANEL_QSS, make_font
@@ -329,7 +329,7 @@ class ControlPanel(QWidget):
         self.status_label.setText(" · ".join(parts))
         warnings = [status.message] if status.message else []
         if status.cpu_only:
-            warnings.append(CPU_ONLY_NOTICE)
+            warnings.append(cpu_only_notice())
         if status.overflows > 0:
             warnings.append(f"掉音 {status.overflows} 次（電腦太忙，可降低等級）")
         self.warning_label.setText("；".join(warnings))

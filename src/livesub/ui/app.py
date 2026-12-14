@@ -64,6 +64,7 @@ class LiveSubApp(QObject):
             self.tray.toggleRequested.connect(self.toggle_panel)
             self.tray.startStopRequested.connect(self.start_stop)
             self.tray.quitRequested.connect(self.quit)
+            self.tray.diagnosticsRequested.connect(self.export_diagnostics)
 
         self.hotkeys = HotkeyManager(qapp)
         hotkeys_ok = settings.runtime.hotkeys and self.hotkeys.register()
@@ -196,6 +197,22 @@ class LiveSubApp(QObject):
             config.save(self.settings, self.config_path)
         except OSError as e:
             log.warning("設定儲存失敗：%s", e)
+
+    def export_diagnostics(self) -> None:
+        from .. import diagnostics
+        from .diagexport import EXPORTED, export_async
+
+        def done(out, err) -> None:
+            if err is not None:
+                log.error("診斷資料匯出失敗", exc_info=err)
+                if self.tray is not None:
+                    self.tray.showMessage("即時字幕", f"匯出診斷資料失敗：{err}")
+                return
+            if self.tray is not None:
+                self.tray.showMessage("即時字幕", EXPORTED.format(path=out))
+            diagnostics.reveal(out)
+
+        export_async(self, done)
 
     def quit(self) -> None:
         self.qapp.quit()

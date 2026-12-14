@@ -9,6 +9,14 @@ from .hardware import HardwareInfo
 
 CPU_ONLY_NOTICE = ("目前以 CPU 執行辨識，字幕會延遲數秒。NVIDIA 顯卡或 Intel 內顯可加速：若電腦有，"
                    "請確認驅動後重新執行安裝程式；AMD 內顯目前不支援加速。")
+CPU_ONLY_NOTICE_BUNDLE = ("目前以 CPU 執行辨識，字幕會延遲數秒。"
+                          "這版免安裝版的 Intel 內顯加速需要較新的顯示卡驅動。")
+
+
+def cpu_only_notice() -> str:
+    from . import paths
+
+    return CPU_ONLY_NOTICE_BUNDLE if paths.bundle_dir() is not None else CPU_ONLY_NOTICE
 
 
 LITE_MIGRATION_NOTICE = ("為了字幕速度，這台電腦已改用 Whisper base 辨識，錯字率會比 small 高。"

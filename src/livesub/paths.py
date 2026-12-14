@@ -32,6 +32,17 @@ def data_dir() -> Path:
     return Path(user_data_dir(APP, appauthor=False))
 
 
+def bundle_dir() -> Path | None:
+    """免安裝版資料夾（啟動器設定 LIVESUB_BUNDLE_DIR）；一般安裝為 None。"""
+    v = os.environ.get("LIVESUB_BUNDLE_DIR")
+    return Path(v) if v else None
+
+
+def bundle_models_dir() -> Path | None:
+    b = bundle_dir()
+    return b / "models" if b else None
+
+
 def models_dir() -> Path:
     return data_dir() / "models"
 

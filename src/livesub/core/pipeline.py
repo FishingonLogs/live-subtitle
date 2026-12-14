@@ -27,7 +27,7 @@ from typing import Callable
 
 import numpy as np
 
-from .. import models, profiles
+from .. import models, paths, profiles
 from ..config import Settings
 from ..profiles import Profile
 from . import textproc
@@ -389,7 +389,8 @@ class Pipeline:
                 continue
             note = "" if p.name == self.profile.name else f"已自動退回「{p.label}」（{errors[0]}）"
             if note and any("模型未下載" in e for e in errors):
-                note += "；請重新執行安裝程式（install.ps1）下載新版需要的模型"
+                note += ("；請重新開啟即時字幕，會自動補下載" if paths.bundle_dir() is not None
+                         else "；請重新執行安裝程式（install.ps1）下載新版需要的模型")
             peng, pnote = self._build_partial_asr(p)
             return eng, peng, p, "；".join(x for x in (note, pnote) if x)
         raise RuntimeError("沒有可用的辨識模型：" + "；".join(errors))
@@ -725,15 +726,16 @@ class Pipeline:
         text = textproc.clean(r.text, confident=not low_conf, taiwan_phrases=tw)
         if not text and r.text.strip():
             s.stats["filtered"] += 1
-            log.debug("丟棄辨識結果 %r（low_conf=%s, voiced=%.2f）", r.text, low_conf, ev.voiced_ratio)
+            log.debug("丟棄辨識結果（low_conf=%s, voiced=%.2f）%s%r", low_conf, ev.voiced_ratio,
+                      textproc.LOG_TEXT_MARK, r.text)
         lang = textproc.detect_lang(text, r.language) if text else (r.language or "zh")
         line = s.board.add_final(ev.utt_id, r.text, text, lang)
         if line is None:
             return
         silence = 0.0 if ev.forced else SegmenterConfig().end_silence_s
         s.latencies.append(self._clock() - ev.emitted_at + silence)
-        log.info("final #%d [%s%s] %.2fs asr=%.2fs：%s", ev.utt_id, lang, "/切段" if ev.forced else "",
-                 s.latencies[-1], r.seconds, text)
+        log.info("final #%d [%s%s] %.2fs asr=%.2fs：%s%s", ev.utt_id, lang, "/切段" if ev.forced else "",
+                 s.latencies[-1], r.seconds, textproc.LOG_TEXT_MARK, text)
         if s.profile is not None and s.profile.partial_interval_s > 0 and not s.partials_off:
             self._guard_latency(s, lang, s.latencies[-1])
         self._remember_context(s, text, lang)

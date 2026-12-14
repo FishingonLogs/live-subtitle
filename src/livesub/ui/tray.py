@@ -12,6 +12,7 @@ from .theme import PANEL_QSS
 class TrayIcon(QSystemTrayIcon):
     toggleRequested = Signal()
     startStopRequested = Signal()
+    diagnosticsRequested = Signal()
     quitRequested = Signal()
 
     def __init__(self, parent: QObject | None = None):
@@ -25,6 +26,8 @@ class TrayIcon(QSystemTrayIcon):
         toggle_action.triggered.connect(self.toggleRequested.emit)
         self._start_action = self._menu.addAction("開始")
         self._start_action.triggered.connect(self.startStopRequested.emit)
+        diag_action = self._menu.addAction("匯出診斷資料")
+        diag_action.triggered.connect(self.diagnosticsRequested.emit)
         self._menu.addSeparator()
         quit_action = self._menu.addAction("結束")
         quit_action.triggered.connect(self.quitRequested.emit)

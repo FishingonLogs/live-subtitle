@@ -7,13 +7,19 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
+import threading
+import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import paths
+
+log = logging.getLogger(__name__)
 
 # 名稱、repo、來源、基底、轉檔者中出現以下字串者一律禁用（不分大小寫）
 FORBIDDEN_SOURCES = (
@@ -134,10 +140,43 @@ def check_policy() -> list[str]:
 MANIFEST = ".manifest.json"
 
 
-def local_dir(key: str) -> Path:
-    """每個 revision 一個資料夾：registry 換 revision 後舊權重不會被誤用。"""
+def _dirname(key: str) -> str:
     spec = REGISTRY[key]
-    return paths.models_dir() / f"{spec.repo.replace('/', '--')}@{spec.revision[:12]}"
+    return f"{spec.repo.replace('/', '--')}@{spec.revision[:12]}"
+
+
+def user_dir(key: str) -> Path:
+    """每個 revision 一個資料夾：registry 換 revision 後舊權重不會被誤用。下載一律寫這裡。"""
+    return paths.models_dir() / _dirname(key)
+
+
+def _bundle_dir(key: str) -> Path | None:
+    """免安裝版的模型資料夾。使用者解壓時可能多包一層，所以幾種常見位置都找；第一個有效的為準。"""
+    b = paths.bundle_dir()
+    if b is None:
+        return None
+    name = _dirname(key)
+    cands = [b / "models" / name]
+    for pattern in (f"*/models/{name}", f"models/*/{name}", f"models/*/models/{name}"):
+        try:
+            cands += sorted(b.glob(pattern))
+        except OSError:
+            pass
+    for c in cands:
+        if _valid(key, c):
+            return c
+    return cands[0]
+
+
+def local_dir(key: str) -> Path:
+    """實際使用的位置：使用者資料夾有效就用它，其次免安裝版的 models（唯讀），都沒有則回傳使用者資料夾。"""
+    u = user_dir(key)
+    if _valid(key, u):
+        return u
+    b = _bundle_dir(key)
+    if b is not None and _valid(key, b):
+        return b
+    return u
 
 
 def _sha256(path: Path) -> str:
@@ -154,33 +193,68 @@ def _read_manifest(d: Path) -> dict | None:
     import json
 
     try:
-        return json.loads((d / MANIFEST).read_text("utf-8"))
+        m = json.loads((d / MANIFEST).read_text("utf-8"))
     except (OSError, ValueError):
         return None
+    return m if isinstance(m, dict) else None
+
+
+def _entries(key: str, d: Path) -> dict[str, tuple[int, str]] | None:
+    """manifest 通過格式與 revision 檢查才回傳 {檔名: (size, sha256)}；任何格式錯誤都當作無效。"""
+    spec = REGISTRY[key]
+    m = _read_manifest(d)
+    if m is None or m.get("revision") != spec.revision:
+        return None
+    files = m.get("files")
+    if not isinstance(files, dict):
+        return None
+    out = {}
+    for f in spec.files:
+        e = files.get(f)
+        if not isinstance(e, dict):
+            return None
+        size, sha = e.get("size"), e.get("sha256")
+        if type(size) is not int or not isinstance(sha, str):
+            return None
+        out[f] = (size, sha)
+    return out
+
+
+def _valid(key: str, d: Path) -> bool:
+    ent = _entries(key, d)
+    if ent is None:
+        return False
+    try:
+        return all((d / f).is_file() and (d / f).stat().st_size == ent[f][0] for f in ent)
+    except OSError:
+        return False
 
 
 def is_downloaded(key: str) -> bool:
     """快速檢查（每次啟動都會跑）：manifest 的 revision 相符，且每個必要檔案存在、大小相符。"""
-    spec = REGISTRY[key]
-    d = local_dir(key)
-    m = _read_manifest(d)
-    if not m or m.get("revision") != spec.revision:
-        return False
-    files = m.get("files", {})
-    for f in spec.files:
-        p = d / f
-        if f not in files or not p.is_file() or p.stat().st_size != files[f]["size"]:
-            return False
-    return True
+    if _valid(key, user_dir(key)):
+        return True
+    b = _bundle_dir(key)
+    return b is not None and _valid(key, b)
+
+
+def _verify_dir(key: str, d: Path) -> list[str]:
+    ent = _entries(key, d)
+    if ent is None:
+        return list(REGISTRY[key].files)
+    bad = []
+    for f in REGISTRY[key].files:
+        try:
+            if not (d / f).is_file() or _sha256(d / f) != ent[f][1]:
+                bad.append(f)
+        except OSError:
+            bad.append(f)
+    return bad
 
 
 def verify(key: str) -> list[str]:
     """完整檢查（setup 時跑）：重算 sha256 與 manifest 比對，回傳損壞的檔名。"""
-    d = local_dir(key)
-    m = _read_manifest(d) or {}
-    files = m.get("files", {})
-    return [f for f in REGISTRY[key].files
-            if f not in files or not (d / f).is_file() or _sha256(d / f) != files[f]["sha256"]]
+    return _verify_dir(key, local_dir(key))
 
 
 def _remote_lfs_hashes(spec: ModelSpec) -> dict[str, str]:
@@ -209,13 +283,15 @@ def download(key: str, progress=None, force: bool = False) -> Path:
     from huggingface_hub import snapshot_download
 
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-    target = local_dir(key)
+    target = user_dir(key)  # 絕不動免安裝版的 models（唯讀）
     tmp = target.with_name(target.name + ".partial")
     tmp.mkdir(parents=True, exist_ok=True)
     if progress:
-        progress(f"下載 {spec.repo}（約 {spec.size_mb} MB）…")
+        progress(f"下載 {spec.repo}（約 {spec.size_mb} MB），下載中，請稍候…")
     snapshot_download(spec.repo, revision=spec.revision, local_dir=str(tmp),
                       allow_patterns=list(spec.files) + ["README.md"])
+    if progress:
+        progress("下載完成，檢查檔案…")
     missing = [f for f in spec.files if not (tmp / f).is_file()]
     if missing:
         raise RuntimeError(f"{spec.repo} 下載不完整，缺少：{', '.join(missing)}")
@@ -230,10 +306,102 @@ def download(key: str, progress=None, force: bool = False) -> Path:
     (tmp / MANIFEST).write_text(json.dumps({"repo": spec.repo, "revision": spec.revision, "files": files},
                                            indent=1), "utf-8")
     shutil.rmtree(tmp / ".cache", ignore_errors=True)
-    if target.exists():
-        shutil.rmtree(target)
-    tmp.rename(target)
+    _swap_in(tmp, target)
     return target
+
+
+def _rename_retry(src: Path, dst: Path) -> None:
+    """防毒軟體或索引服務剛好鎖住檔案時 rename 會 PermissionError：重試幾次。"""
+    for i in range(5):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if i == 4:
+                raise
+            time.sleep(1)
+
+
+def _swap_in(tmp: Path, target: Path) -> None:
+    old = target.with_name(target.name + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    if old.exists():  # 殘留的備份刪不掉（被鎖住）：改用唯一名稱，不擋住這次更新
+        old = target.with_name(f"{target.name}.old.{os.getpid()}.{time.time_ns()}")
+    had = target.exists()
+    if had:
+        _rename_retry(target, old)
+    try:
+        _rename_retry(tmp, target)
+    except BaseException:
+        if had and not target.exists():
+            try:
+                _rename_retry(old, target)
+            except OSError as e:
+                log.error("還原舊模型失敗：%s -> %s：%s", old, target, e)
+        raise
+    if had:
+        try:
+            shutil.rmtree(old)
+        except OSError as e:
+            log.warning("刪除舊模型備份失敗（可手動刪除）：%s：%s", old, e)
+
+
+def import_pack(zip_path, progress=None, cancel: threading.Event | None = None) -> list[str]:
+    """把模型包 zip 內的 models/<資料夾>/<檔名> 解到使用者模型資料夾。
+
+    只接受登錄模型資料夾下的單層檔案，檔名必須是該模型的必要檔案、manifest 或 README；其餘一律略過。
+    先解到暫存資料夾，SHA-256 完整驗證通過才換上，回傳匯入成功的 key。
+    cancel 被設定時在檔案之間停下、清掉暫存並回傳已完成的 key（換上的動作本身不中斷）。
+    """
+    by_dir = {_dirname(k): k for k in REGISTRY}
+    root = paths.models_dir()
+    staged: dict[str, Path] = {}
+    done: list[str] = []
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            items = []
+            for info in z.infolist():
+                if info.is_dir():
+                    continue
+                raw = info.filename.replace("\\", "/")
+                parts = raw.split("/")
+                if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw) or ".." in parts or len(parts) < 3:
+                    continue
+                folder, name = parts[-2], parts[-1]
+                if parts[-3] != "models" or folder not in by_dir:
+                    continue
+                if name not in REGISTRY[by_dir[folder]].files and name not in (MANIFEST, "README.md"):
+                    continue
+                items.append((info, folder, name))
+            for n, (info, folder, name) in enumerate(items, 1):
+                if cancel is not None and cancel.is_set():
+                    return done
+                st = root / (folder + ".importing")
+                try:
+                    if folder not in staged:
+                        shutil.rmtree(st, ignore_errors=True)
+                        staged[folder] = st
+                    st.mkdir(parents=True, exist_ok=True)
+                    with z.open(info) as src, open(st / name, "wb") as out:
+                        shutil.copyfileobj(src, out, 1 << 20)
+                except OSError as e:
+                    log.warning("匯入 %s/%s 失敗，略過：%s", folder, name, e)
+                    if progress:
+                        progress(f"略過 {folder}/{name}：{e}")
+                    continue
+                if progress and (n == len(items) or n % 5 == 0):
+                    progress(f"匯入中… {n}/{len(items)}")
+        for folder, st in staged.items():
+            if cancel is not None and cancel.is_set():
+                return done
+            key = by_dir[folder]
+            if _valid(key, st) and not _verify_dir(key, st):
+                _swap_in(st, root / folder)
+                done.append(key)
+        return done
+    finally:
+        for st in staged.values():
+            shutil.rmtree(st, ignore_errors=True)
 
 
 def resolve(key: str) -> Path:
@@ -244,5 +412,5 @@ def resolve(key: str) -> Path:
     if any(is_forbidden(x) for x in (spec.key, spec.repo, spec.origin, spec.base, spec.converter)):
         raise ValueError(f"禁用的模型來源：{spec.repo}")
     if not is_downloaded(key):
-        raise FileNotFoundError(f"模型 {key} 尚未下載或不完整，請重新執行 livesub-setup")
+        raise FileNotFoundError(f"模型 {key} 尚未下載或不完整：請重新開啟即時字幕（會自動補下載），或重新執行安裝程式")
     return local_dir(key)

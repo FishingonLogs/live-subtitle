@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import json
 import os
 import subprocess
@@ -30,6 +31,8 @@ PARTIAL_BUDGET = 0.6  # 獨立 partial 引擎在定稿同時進行時，單次�
 PARTIAL_JOIN_S = 10.0  # 校正結束後等 partial 推論收尾的上限；超過就判定這一級不可用
 MIN_MATCHED_CHARS = 6  # 5 秒測試音至少要辨識出這麼多個對得上的字（擋住只輸出「的」之類的異常）
 SLOW_LITE_WARNING = "這台電腦內顯偏慢，字幕可能延遲超過 1.5 秒；筆電請插電並使用高效能電源模式。"
+SLOW_CPU_WARNING = "這台電腦較慢，字幕會延遲數秒"
+_crash_file = None  # faulthandler 需要檔案物件一直開著
 SAFETY_MODEL = "whisper-base"  # CPU 保底：一律下載，離線時也能退回
 BENCH_TEXT = "大家好，歡迎參加今天的工作坊。我們今天要介紹圖書館的數位資源，以及如何查詢期刊論文。"
 
@@ -49,7 +52,7 @@ def bench_audio() -> tuple[np.ndarray, str | None]:
             "Add-Type -AssemblyName System.Speech;"
             "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
             "$v=$s.GetInstalledVoices()|?{$_.VoiceInfo.Culture.Name -like 'zh-*'}|select -First 1;"
-            "if($v){$s.SelectVoice($v.VoiceInfo.Name)};"
+            "if(-not $v){exit 2};$s.SelectVoice($v.VoiceInfo.Name);"
             "$f=New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000,"
             "[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen,[System.Speech.AudioFormat.AudioChannel]::Mono);"
             "$s.SetOutputToWaveFile($env:LIVESUB_WAV,$f);$s.Speak($env:LIVESUB_TEXT);$s.Dispose()"
@@ -60,6 +63,8 @@ def bench_audio() -> tuple[np.ndarray, str | None]:
                            creationflags=0x08000000, env=env)
         except (OSError, subprocess.SubprocessError):
             pass
+        if not out.exists() or out.stat().st_size <= 10000:
+            out.unlink(missing_ok=True)  # 沒有中文語音時不留下半成品
     if out.exists() and out.stat().st_size > 10000:
         a = read_wav(out)
         return a[: 16000 * 5], BENCH_TEXT
@@ -83,6 +88,14 @@ def _ensure(key: str) -> None:
     if models.is_downloaded(key):
         bad = models.verify(key)
         if not bad:
+            return
+        u, b = models.user_dir(key), models._bundle_dir(key)
+        if (models.local_dir(key) == u and b is not None and models._valid(key, b)
+                and not models._verify_dir(key, b)):
+            say(f"{key} 使用者資料夾的檔案損毀（{', '.join(bad)}），改用內附的模型")
+            import shutil
+
+            shutil.rmtree(u, ignore_errors=True)
             return
         say(f"{key} 檔案損毀（{', '.join(bad)}），重新下載")
         models.download(key, progress=say, force=True)
@@ -259,17 +272,23 @@ def choose(hw: hardware.HardwareInfo, forced: str | None, skip_bench: bool) -> t
             if "partial_s" in r:
                 say(f"  即時辨識 {r['partial_s']} 秒／次（上限 {PARTIAL_BUDGET}），輸出：{r['partial_text'][:40]}")
             sim, psim = r.get("similarity"), r.get("partial_similarity")
-            if (sim is not None and sim < MIN_SIMILARITY) or not r["text"].strip():
+            check = expected is not None  # 合成訊號沒有可比對的文字：只看能不能跑與時間
+            if check and ((sim is not None and sim < MIN_SIMILARITY) or not r["text"].strip()):
                 # 能跑但辨識結果是空的或亂碼（例如 GPU 編譯器出錯）：不能採用
                 say(f"  辨識結果不正確（相似度 {sim}），降一級")
-            elif p.partial_model and ((psim is not None and psim < MIN_SIMILARITY) or not r["partial_text"].strip()):
+            elif check and p.partial_model and ((psim is not None and psim < MIN_SIMILARITY) or not r["partial_text"].strip()):
                 say(f"  即時辨識結果不正確（相似度 {psim}），降一級")
-            elif skip_bench or within or (forced and p.name != "intel-gpu-lite"):
+            elif skip_bench or within or (forced and p.name not in ("intel-gpu-lite", "cpu-low")):
                 return p, log
             elif p.name == "intel-gpu-lite":
                 # 輸出正確、只是偏慢：再退只會退到 CPU（更慢），所以保留並警告（手動指定時也一樣）
                 r["slow_warning"] = True
                 say(f"  {SLOW_LITE_WARNING}")
+                return p, log
+            elif p.name == "cpu-low":
+                # 最後一級：能跑、輸出正確、只是超過預算，沒有更低的可退，保留並提醒
+                r["slow_warning"] = True
+                say(f"  {SLOW_CPU_WARNING}")
                 return p, log
             else:
                 say("  太慢，降一級")
@@ -322,44 +341,79 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    os.environ.pop("HF_HUB_OFFLINE", None)  # 設定一定要能連網（必須在 huggingface_hub 載入前）
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")  # xet 下載器不吃 truststore，SSL 檢查的網路會失敗
+    global _crash_file
+    try:
+        paths.data_dir().mkdir(parents=True, exist_ok=True)
+        f = open(paths.data_dir() / "crash.log", "a", encoding="utf-8")
+        faulthandler.enable(file=f)
+        _crash_file = f
+    except OSError:
+        pass
     ap = argparse.ArgumentParser(prog="livesub-setup", description="偵測硬體、下載模型並寫入設定")
     ap.add_argument("--profile", choices=sorted(profiles.PROFILES), help="跳過自動選擇，直接用這個等級")
     ap.add_argument("--skip-bench", action="store_true", help="不因速度降級（只要能載入就用）")
+    ap.add_argument("--conservative", action="store_true",
+                    help="等同 --profile cpu-low --skip-bench，但不記成手動指定（之後重跑仍會自動偵測）")
     ap.add_argument("--no-shortcut", action="store_true")
     args = ap.parse_args(argv)
+    if args.conservative and args.profile:
+        ap.error("--conservative 不能與 --profile 並用")
+    forced = "cpu-low" if args.conservative else args.profile
+    skip_bench = args.skip_bench or args.conservative
 
     if models.check_policy():
         raise SystemExit("模型清單不合規：" + "; ".join(models.check_policy()))
+    try:  # 用 Windows 憑證庫，學校／公司的 SSL 檢查才不會讓下載失敗
+        import truststore
+
+        truststore.inject_into_ssl()
+    except Exception:
+        pass
     hw = hardware.detect()
+    bundle = paths.bundle_dir() is not None
     gpus = ", ".join(f"{g.name}{f' {g.vram_mb}MB' if g.vram_mb else ''}" for g in hw.gpus) or "無"
     say(f"CPU：{hw.cpu_name}（{hw.physical_cores} 核）  RAM：{hw.ram_gb} GB  GPU：{gpus}")
 
-    p, log = choose(hw, args.profile, args.skip_bench)
+    if bundle and any(g.vendor == "nvidia" for g in hw.gpus):
+        hw = replace(hw, gpus=[g for g in hw.gpus if g.vendor != "nvidia"])
+        say("這版免安裝版先用 CPU／Intel 等級，NVIDIA 加速版之後提供")
+    p, log = choose(hw, forced, skip_bench)
     mt = probe_translation(p)
     say(f"翻譯測試：{mt}")
 
     s = config.load()
-    if (s.runtime.profile == "intel-gpu" and not s.runtime.profile_override and not args.profile
+    if bundle and not forced and s.runtime.profile_override:
+        try:
+            if profiles.get(s.runtime.profile_override).extra == "cuda":
+                s.runtime.profile_override = ""  # 舊設定指到 NVIDIA 等級：免安裝版用不了
+        except KeyError:
+            pass
+    if (s.runtime.profile == "intel-gpu" and not s.runtime.profile_override and not forced
             and p.name == "intel-gpu-lite"):
         say(profiles.LITE_MIGRATION_NOTICE)  # 舊使用者重跑安裝被改成 lite：這裡就說明，執行期不必再提示
         s.runtime.lite_migration_notice_shown = True
     s.runtime.profile = p.name
-    if args.profile:  # 手動指定記成 override，執行期的自動遷移（intel-gpu → lite）不會動到它
+    if args.conservative:
+        s.runtime.profile_override = ""  # 保守模式不記成手動指定；舊的手動指定也要清掉，否則會蓋過這次的結果
+    elif args.profile:  # 手動指定記成 override，執行期的自動遷移（intel-gpu → lite）不會動到它
         s.runtime.profile_override = p.name
     s.runtime.cpu_threads = p.cpu_threads  # 依真實實體核心數校正的值，執行期沿用
     config.save(s)
     info = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "hardware": hw.to_dict(), "profile": p.name,
-            "probes": log, "translation": mt, "forced": args.profile}
+            "probes": log, "translation": mt, "forced": forced}
     (paths.config_dir() / "setup.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), "utf-8")
 
-    if not args.no_shortcut:
+    if not args.no_shortcut and not bundle:
         for lnk in create_shortcuts(Path(__file__).resolve().parents[2]):
             say(f"已建立捷徑：{lnk}")
     if p.is_cpu_only:
-        say(profiles.CPU_ONLY_NOTICE)
+        say("提醒：" + profiles.cpu_only_notice())
     if log and log[-1].get("slow_warning"):
-        say(SLOW_LITE_WARNING)
+        say("提醒：" + (SLOW_CPU_WARNING + "。" if p.name == "cpu-low" else SLOW_LITE_WARNING))
     say(f"完成！使用等級：{p.label}。設定檔：{paths.config_file()}")
     return 0
 

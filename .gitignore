@@ -11,3 +11,6 @@ node_modules/
 shots/
 kernel.errors.txt
 install.log
+
+build/
+dist/

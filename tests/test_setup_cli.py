@@ -244,7 +244,7 @@ def _lite_choose(monkeypatch, decode, wait, ok=True, sim=1.0):
             return {"ok": True, "text": "ok", "decode_5s": 0.1, "similarity": 1.0}
         return {"ok": ok, "error": "x", "text": "ok", "decode_5s": decode, "shared_wait_s": wait, "similarity": sim}
 
-    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, None))
+    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, "大家好"))
     monkeypatch.setattr(setup_cli, "ensure_models", lambda p: None)
     monkeypatch.setattr(setup_cli, "probe", fake_probe)
     monkeypatch.setattr(profiles, "probe_openvino_gpu", lambda: True)
@@ -311,7 +311,7 @@ def test_budget_uses_unrounded_medians(monkeypatch, capsys):
         return {"ok": True, "text": "ok", "decode_5s": 0.5, "shared_wait_s": 0.5, "similarity": 1.0,
                 "raw": {"decode_5s": 0.504, "shared_wait_s": 0.504}}
 
-    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, None))
+    monkeypatch.setattr(setup_cli, "bench_audio", lambda: (None, "大家好"))
     monkeypatch.setattr(setup_cli, "ensure_models", lambda p: None)
     monkeypatch.setattr(setup_cli, "probe", fake_probe)
     monkeypatch.setattr(profiles, "probe_openvino_gpu", lambda: True)

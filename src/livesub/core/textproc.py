@@ -7,6 +7,9 @@ import unicodedata
 from difflib import SequenceMatcher
 from functools import lru_cache
 
+# log 中辨識文字／譯文前的標記；診斷匯出時依此移除後面的字幕內容
+LOG_TEXT_MARK = "｜TEXT｜"
+
 # Whisper 在靜音／雜音上常見的幻覺句（整段相似才丟，避免誤殺正常句子）
 # 一律丟：幾乎不可能是講者真的說的
 HALLUCINATIONS = [

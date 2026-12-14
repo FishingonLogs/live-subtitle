@@ -428,7 +428,7 @@ wheels = [
 
 [[package]]
 name = "live-subtitle"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "ctranslate2" },
@@ -447,6 +447,7 @@ dependencies = [
     { name = "sounddevice" },
     { name = "tomli", marker = "python_full_version < '3.11'" },
     { name = "tomli-w" },
+    { name = "truststore" },
 ]
 
 [package.optional-dependencies]
@@ -482,6 +483,7 @@ requires-dist = [
     { name = "sounddevice", specifier = ">=0.5" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2" },
     { name = "tomli-w", specifier = ">=1.0" },
+    { name = "truststore", specifier = ">=0.10" },
 ]
 provides-extras = ["cuda", "intel"]
 
